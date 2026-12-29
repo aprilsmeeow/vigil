@@ -1,4 +1,6 @@
-import { useState } from "react";
+import { Pager, usePaged, orEmpty } from "./Pager";
+import { useMemo, useState } from "react";
+import { useScanProgress } from "../progressStore";
 import { Skeleton } from "./Skeleton";
 import { Collapse } from "../motion";
 import {
@@ -21,7 +23,6 @@ import {
 import type {
   DefaultTargetsResponse,
   ScanMode,
-  ScanProgress,
   ScanRecord,
   ScanSchedule,
   StartupItem,
@@ -41,7 +42,6 @@ interface DashboardViewProps {
   onCancelScan: () => void;
   isScanning: boolean;
   cancelling?: boolean;
-  progress: ScanProgress | null;
   history: ScanRecord[];
   selectedScanId: string | null;
   onSelectScan: (scan: ScanRecord) => void;
@@ -88,7 +88,6 @@ export function DashboardView({
   onCancelScan,
   isScanning,
   cancelling = false,
-  progress,
   history,
   selectedScanId,
   onSelectScan,
@@ -107,18 +106,23 @@ export function DashboardView({
   const [skippedOpen, setSkippedOpen] = useState(false);
   const [startupExpanded, setStartupExpanded] = useState(false);
 
-  const uniqueHistory = (() => {
+  const uniqueHistory = useMemo(() => {
     const seen = new Set<string>();
     return history.filter((s) => {
       if (seen.has(s.id)) return false;
       seen.add(s.id);
       return true;
     });
-  })();
+  }, [history]);
   const totalScans = uniqueHistory.length;
   const totalFilesEver = uniqueHistory.reduce((acc, s) => acc + s.files_scanned, 0);
   const latestScan = uniqueHistory[0] ?? null;
   const suspiciousStartupCount = startupItems.filter((i) => i.suspicious).length;
+  const drivers = useMemo(() => [...orEmpty(latestScan?.driver_audit)].sort((a, b) => Number(b.suspicious) - Number(a.suspicious)), [latestScan?.driver_audit]);
+  const sortedStartup = useMemo(() => [...startupItems].sort((a, b) => Number(b.suspicious) - Number(a.suspicious)), [startupItems]);
+  const driverPage = usePaged(drivers, 20, latestScan?.id);
+  const startupPage = usePaged(sortedStartup, 20);
+  const historyPage = usePaged(uniqueHistory, 10);
 
   return (
     <div className="view-stack">
@@ -260,9 +264,12 @@ export function DashboardView({
 
         {scanMode === "full" && (
           <div className="target-summary">
-            <span className="target-label">Full Targets:</span>
+            <span className="target-label">Full scan covers all fixed drives:</span>
             <span className="mono-inline">
-              {defaultTargets?.full_scan_paths.join("  ·  ") || "C:\\Users  ·  C:\\ProgramData  ·  C:\\Windows\\Temp"}
+              {defaultTargets?.full_scan_paths.join("  ·  ") || "Detecting drives…"}
+            </span>
+            <span style={{ opacity: 0.7, fontSize: 11, flexBasis: "100%" }}>
+              Includes Program Files and other partitions. Skips Windows\WinSxS and other system stores, Vigil's own folders, and media and game asset files.
             </span>
           </div>
         )}
@@ -291,72 +298,7 @@ export function DashboardView({
           </div>
         )}
 
-        {(isScanning || progress) && (
-          <div className="progress-panel">
-            <div className="progress-header">
-              <div className="progress-status">
-                <span className={isScanning ? "pulse-dot active" : "pulse-dot done"} />
-                <span>
-                  {isScanning
-                    ? cancelling
-                      ? "Cancelling scan…"
-                      : `${progress?.phase || "Preparing scan"}…`
-                    : progress?.phase === "Scan cancelled"
-                      ? "Scan cancelled"
-                      : "Last scan completed"}
-                </span>
-              </div>
-              <span className="progress-pct">
-                {progress ? `${progress.percent.toFixed(1)}%` : "0.0%"}
-              </span>
-            </div>
-
-            <div className="progress-track">
-              <div
-                className="progress-fill"
-                style={{ transform: `scaleX(${Math.min(100, progress?.percent ?? 0) / 100})` }}
-              />
-            </div>
-
-            <div className="progress-metrics">
-              <div className="metric-chip">
-                <FileSearch size={14} />
-                <span>
-                  Files scanned:{" "}
-                  <strong>
-                    {progress?.files_scanned.toLocaleString() ?? 0}
-{progress?.total_files != null
-                      ? ` / ${progress.total_files.toLocaleString()}`
-                      : progress?.files_discovered
-                        ? ` / ${progress.files_discovered.toLocaleString()}+`
-                        : ""}
-                  </strong>
-                </span>
-              </div>
-              <div className="metric-chip">
-                <AlertTriangle size={14} />
-                <span>
-                  Threats found:{" "}
-                  <strong className={(progress?.threats_found ?? 0) > 0 ? "text-amber" : ""}>
-                    {progress?.threats_found ?? 0}
-                  </strong>
-                </span>
-              </div>
-              <div className="metric-chip">
-                <Clock size={14} />
-                <span>
-                  Elapsed: <strong>{formatDuration(progress?.elapsed_ms ?? 0)}</strong>
-                </span>
-              </div>
-            </div>
-
-            {progress?.current_file && (
-              <div className="current-file mono-path" title={progress.current_file}>
-                Inspecting: {progress.current_file}
-              </div>
-            )}
-          </div>
-        )}
+        <ProgressPanel isScanning={isScanning} cancelling={cancelling} />
       </section>
 
       {/* Quick Summary Stats */}
@@ -443,7 +385,7 @@ export function DashboardView({
           </div>
           <Collapse open={driversOpen}>
             <div style={{ display: "flex", flexDirection: "column", gap: 8, marginTop: 12 }}>
-              {latestScan.driver_audit.map((drv) => (
+              {driverPage.items.map((drv) => (
                 <div
                   key={drv.id}
                   style={{
@@ -485,6 +427,7 @@ export function DashboardView({
                   </span>
                 </div>
               ))}
+              <Pager paged={driverPage} />
             </div>
           </Collapse>
         </section>
@@ -528,7 +471,7 @@ export function DashboardView({
             ) : startupItems.length === 0 ? (
               <div className="empty-inline">No startup entries found.</div>
             ) : (
-              startupItems.map((item) => (
+              startupPage.items.map((item) => (
                 <div key={item.id} className="resource-card">
                   <div className="resource-card-top">
                     <div className="threat-badges">
@@ -551,6 +494,7 @@ export function DashboardView({
                 </div>
               ))
             )}
+            <Pager paged={startupPage} />
           </div>
         </Collapse>
       </section>
@@ -581,7 +525,7 @@ export function DashboardView({
                 </tr>
               </thead>
               <tbody>
-                {history.map((scan) => {
+                {historyPage.items.map((scan) => {
                   const isSelected = scan.id === selectedScanId;
                   return (
                     <tr
@@ -617,9 +561,84 @@ export function DashboardView({
                 })}
               </tbody>
             </table>
+            <Pager paged={historyPage} />
           </div>
         )}
       </section>
     </div>
+  );
+}
+
+function ProgressPanel({ isScanning, cancelling }: { isScanning: boolean; cancelling?: boolean }) {
+  const progress = useScanProgress();
+  return (
+    <>
+        {(isScanning || progress) && (
+          <div className="progress-panel">
+            <div className="progress-header">
+              <div className="progress-status">
+                <span className={isScanning ? "pulse-dot active" : "pulse-dot done"} />
+                <span>
+                  {isScanning
+                    ? cancelling
+                      ? "Cancelling scan…"
+                      : `${progress?.phase || "Preparing scan"}…`
+                    : progress?.phase === "Scan cancelled"
+                      ? "Scan cancelled"
+                      : "Last scan completed"}
+                </span>
+              </div>
+              <span className="progress-pct">
+                {progress ? `${progress.percent.toFixed(1)}%` : "0.0%"}
+              </span>
+            </div>
+
+            <div className="progress-track">
+              <div
+                className="progress-fill"
+                style={{ transform: `scaleX(${Math.min(100, progress?.percent ?? 0) / 100})` }}
+              />
+            </div>
+
+            <div className="progress-metrics">
+              <div className="metric-chip">
+                <FileSearch size={14} />
+                <span>
+                  Files scanned:{" "}
+                  <strong>
+                    {progress?.files_scanned.toLocaleString() ?? 0}
+{progress?.total_files != null
+                      ? ` / ${progress.total_files.toLocaleString()}`
+                      : progress?.files_discovered
+                        ? ` / ${progress.files_discovered.toLocaleString()}+`
+                        : ""}
+                  </strong>
+                </span>
+              </div>
+              <div className="metric-chip">
+                <AlertTriangle size={14} />
+                <span>
+                  Threats found:{" "}
+                  <strong className={(progress?.threats_found ?? 0) > 0 ? "text-amber" : ""}>
+                    {progress?.threats_found ?? 0}
+                  </strong>
+                </span>
+              </div>
+              <div className="metric-chip">
+                <Clock size={14} />
+                <span>
+                  Elapsed: <strong>{formatDuration(progress?.elapsed_ms ?? 0)}</strong>
+                </span>
+              </div>
+            </div>
+
+            {progress?.current_file && (
+              <div className="current-file mono-path" title={progress.current_file}>
+                Inspecting: {progress.current_file}
+              </div>
+            )}
+          </div>
+        )}
+    </>
   );
 }

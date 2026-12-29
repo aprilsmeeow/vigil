@@ -31,6 +31,14 @@ use uuid::Uuid;
 use walkdir::WalkDir;
 
 const MAX_INSPECT_FILE_BYTES: u64 = 25 * 1024 * 1024;
+/// Protected executables are often larger than the general limit.
+const MAX_INSPECT_EXE_BYTES: u64 = 150 * 1024 * 1024;
+
+fn starts_with_mz(path: &Path) -> bool {
+    use std::io::Read;
+    let mut b = [0u8; 2];
+    fs::File::open(path).and_then(|mut f| f.read_exact(&mut b)).is_ok() && &b == b"MZ"
+}
 const MAX_ARCHIVE_FILE_BYTES: u64 = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
@@ -73,17 +81,60 @@ impl ScanOptions {
     }
 }
 
-/// Default scan targets for Windows 11 25H2 Full System Scan (user-mode accessible areas).
+/// Folders under the Windows directory that full scans skip: component stores and caches.
+const FULL_SCAN_SKIPPED_WINDOWS_DIRS: &[&str] = &[
+    "WinSxS", "servicing", "Installer", "assembly", "Microsoft.NET\\assembly", "SoftwareDistribution\\Download",
+    "System32\\DriverStore\\FileRepository", "System32\\CatRoot", "System32\\catroot2", "Logs", "Prefetch",
+];
+
+pub const FULL_SCAN_SCOPE_NOTE: &str = "All fixed drives, including Program Files. Skips Windows\\WinSxS and other system component stores, System Volume Information, Vigil's own folders, and media and game asset files.";
+
+/// Folders excluded from a full scan for speed.
+pub fn full_scan_exclusions(targets: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if cfg!(windows) {
+        let windir = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()));
+        out.extend(FULL_SCAN_SKIPPED_WINDOWS_DIRS.iter().map(|d| windir.join(d)));
+        for t in targets {
+            out.push(t.join("System Volume Information"));
+            out.push(t.join("WindowsApps"));
+        }
+    }
+    out
+}
+
+/// Bulk media and game data that full-drive scans pass over.
+fn is_bulk_asset(path: &Path) -> bool {
+    let Some(e) = path.extension().and_then(|e| e.to_str()) else { return false };
+    matches!(e.to_ascii_lowercase().as_str(),
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "mp3" | "wav" | "flac" | "ogg" | "wem" | "bnk" | "jpg" | "jpeg"
+        | "png" | "gif" | "bmp" | "webp" | "dds" | "tga" | "pak" | "vpk" | "ucas" | "utoc" | "uasset" | "uexp"
+        | "ubulk" | "assets" | "ress" | "bundle" | "bsa" | "ba2" | "forge" | "bk2" | "bik" | "ttf" | "otf")
+}
+
+/// Full scan targets: every fixed drive.
 pub fn default_full_scan_targets() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
-        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
-        let candidates = [
-            PathBuf::from(format!("{}\\Users", drive)),
-            std::env::var("ProgramData").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(format!("{}\\ProgramData", drive))),
-            PathBuf::from(format!("{}\\Windows\\Temp", drive)),
-        ];
-        candidates.into_iter().filter(|p| p.exists()).collect()
+        use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+        const DRIVE_FIXED: u32 = 3;
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string()).to_ascii_uppercase();
+        let mask = unsafe { GetLogicalDrives() };
+        let mut out = Vec::new();
+        for i in 0..26u8 {
+            if mask & (1 << i) == 0 {
+                continue;
+            }
+            let root = format!("{}:\\", (b'A' + i) as char);
+            let w: Vec<u16> = root.encode_utf16().chain(Some(0)).collect();
+            if unsafe { GetDriveTypeW(w.as_ptr()) } == DRIVE_FIXED {
+                if root.starts_with(&drive) { out.insert(0, PathBuf::from(root)) } else { out.push(PathBuf::from(root)) }
+            }
+        }
+        if out.is_empty() {
+            out.push(PathBuf::from(format!("{}\\", drive)));
+        }
+        out
     }
     #[cfg(not(windows))]
     {
@@ -167,10 +218,6 @@ pub fn default_quick_scan_targets(sandbox_root: Option<&Path>) -> Vec<PathBuf> {
     unique
 }
 
-fn is_excluded(path: &Path, exclude_dirs: &[PathBuf]) -> bool {
-    exclude_dirs.iter().any(|ex| path.starts_with(ex))
-}
-
 /// Inspect a single regular file on disk (without YARA / allowlist) — backwards-compatible helper.
 pub fn scan_single_file(path: &Path) -> Option<Detection> {
     scan_single_file_with_context(path, None, &[]).0
@@ -192,11 +239,17 @@ pub fn scan_single_file_full(
     hash_db: Option<&MalwareHashDb>,
     allowlist: &[AllowlistEntry],
 ) -> (Option<Detection>, bool) {
+    if crate::selfguard::is_own_path(path) {
+        return (None, false);
+    }
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(_) => return (None, false),
     };
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INSPECT_FILE_BYTES {
+    if !meta.is_file() || meta.len() == 0 {
+        return (None, false);
+    }
+    if meta.len() > MAX_INSPECT_FILE_BYTES && (meta.len() > MAX_INSPECT_EXE_BYTES || !starts_with_mz(path)) {
         return (None, false);
     }
 
@@ -213,6 +266,10 @@ pub fn scan_single_file_full(
 
     // Check bundled/cached offline malware SHA-256 hash database first (O(1))
     let hash_matched = hash_db.map(|db| db.contains_sha256(&sha256)).unwrap_or(false);
+
+    if !hash_matched && crate::selfguard::is_own_image(&data) {
+        return (None, false);
+    }
 
     let mut hit = match analyze_bytes_with_yara(path, &data, yara) {
         Some(h) => h,
@@ -266,6 +323,10 @@ pub fn scan_single_file_full(
     }
 
     let signature = verify_authenticode(path, &data);
+    if !hash_matched && !crate::rules::survives_trust(&hit, path, &signature) {
+        return (None, false);
+    }
+    crate::rules::apply_context(&mut hit, path, &data, &signature);
     let (severity, severity_reasoning) = compute_severity_for_verdict(
         hit.classification.kind,
         hit.verdict,
@@ -350,9 +411,15 @@ fn scan_archive_file(
             continue;
         }
         let inner_path = Path::new(&member.inner_name);
-        if let Some(hit) = analyze_bytes_with_yara(inner_path, &member.bytes, yara) {
+        if let Some(hit) = crate::rules::analyze_in_context(inner_path, archive_path, &member.bytes, yara) {
             let signature = inspect_pe_signature_bytes(&member.bytes);
             let mut hit = hit;
+            if !hash_db.map(|db| db.contains_sha256(&member_sha)).unwrap_or(false)
+                && !crate::rules::survives_trust(&hit, archive_path, &signature)
+            {
+                continue;
+            }
+            crate::rules::apply_context(&mut hit, archive_path, &member.bytes, &signature);
             if hash_db.map(|db| db.contains_sha256(&member_sha)).unwrap_or(false) {
                 hit.verdict = ThreatVerdict::Harmful;
                 hit.verdict_label = "Harmful (known malware hash)".to_string();
@@ -541,11 +608,12 @@ impl Shared {
     }
 }
 
-fn discover(shared: &Shared, roots: &[PathBuf], exclude: &[PathBuf]) {
+fn discover(shared: &Shared, roots: &[PathBuf], exclude: &[PathBuf], skip_assets: bool) {
     let mut batch = Vec::new();
     let mut last = Instant::now();
     let mut cloud = 0u64;
     let mut errors = 0u64;
+    let excluded = crate::selfguard::Exclusions::new(exclude);
     'roots: for root in roots {
         if shared.stop.load(Ordering::Relaxed) {
             break;
@@ -558,7 +626,7 @@ fn discover(shared: &Shared, roots: &[PathBuf], exclude: &[PathBuf]) {
         for entry in WalkDir::new(root)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !is_excluded(e.path(), exclude))
+            .filter_entry(|e| !excluded.contains(e.path()))
         {
             if shared.stop.load(Ordering::Relaxed) {
                 break 'roots;
@@ -570,7 +638,7 @@ fn discover(shared: &Shared, roots: &[PathBuf], exclude: &[PathBuf]) {
                     continue;
                 }
             };
-            if !entry.file_type().is_file() {
+            if !entry.file_type().is_file() || (skip_assets && is_bulk_asset(entry.path())) {
                 continue;
             }
             let size = match entry.metadata() {
@@ -692,7 +760,8 @@ where
 
     if !cancelled {
         let (s2, roots, ex) = (shared.clone(), options.target_paths.clone(), options.exclude_dirs.clone());
-        if std::thread::Builder::new().name("vigil-discover".into()).spawn(move || discover(&s2, &roots, &ex)).is_err() {
+        let skip_assets = cfg!(windows) && options.scan_mode == "full";
+        if std::thread::Builder::new().name("vigil-discover".into()).spawn(move || discover(&s2, &roots, &ex, skip_assets)).is_err() {
             crate::diag::log("error: could not start discovery thread");
             shared.q().done = true;
         }

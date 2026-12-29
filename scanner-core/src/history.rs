@@ -111,7 +111,7 @@ impl ScanHistoryStore {
 
     fn write_all(&self, records: &[ScanRecord]) -> Result<(), HistoryError> {
         let tmp = self.path.with_extension("json.tmp");
-        let json = serde_json::to_string_pretty(records)?;
+        let json = serde_json::to_string(records)?;
         fs::write(&tmp, json)?;
         fs::rename(tmp, &self.path)?;
         Ok(())

@@ -167,7 +167,7 @@ pub fn parse_pe(data: &[u8]) -> Option<PeInfo> {
         }
 
         let entropy = if (raw_offset as usize) < data.len() && raw_size > 0 {
-            let slice_end = sec_end.min(data.len());
+            let slice_end = sec_end.min(data.len()).min(raw_offset as usize + 4 * 1024 * 1024);
             shannon_entropy(&data[raw_offset as usize..slice_end])
         } else {
             0.0

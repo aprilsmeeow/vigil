@@ -222,7 +222,17 @@ async fn get_scan_history(app: AppHandle) -> Result<Vec<ScanRecord>, String> {
 
 fn get_scan_history_impl(state: &AppState) -> Result<Vec<ScanRecord>, String> {
     let store = ScanHistoryStore::new(&state.data_dir).map_err(|e| e.to_string())?;
-    store.list().map_err(|e| e.to_string())
+    let mut list = store.list().map_err(|e| e.to_string())?;
+    // Only the newest scan is shown up front; older ones load on demand via get_scan_by_id.
+    for r in list.iter_mut().skip(1) {
+        if r.detections.len() > 50 {
+            r.detections = Vec::new();
+        }
+        r.driver_audit = Vec::new();
+        r.archive_notices = Vec::new();
+        r.startup_audit.retain(|s| s.suspicious);
+    }
+    Ok(list)
 }
 
 #[tauri::command]

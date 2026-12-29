@@ -42,7 +42,7 @@ export function useRetained<T>(value: T | null): T | null {
   return value ?? ref.current;
 }
 
-/** Smooth collapsible using grid-template-rows 0fr -> 1fr plus opacity. */
+/** Collapsible. Content mounts only while open and fades in with opacity/transform. */
 export function Collapse({
   open,
   children,
@@ -52,8 +52,9 @@ export function Collapse({
   children: ReactNode;
   className?: string;
 }) {
+  if (!open) return null;
   return (
-    <div className={`collapse ${open ? "is-open" : ""} ${className ?? ""}`} aria-hidden={!open} inert={!open}>
+    <div className={`collapse is-open ${className ?? ""}`}>
       <div className="collapse-inner">
         <div className="collapse-content">{children}</div>
       </div>

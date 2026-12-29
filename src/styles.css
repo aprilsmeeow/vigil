@@ -275,7 +275,7 @@ body,
 }
 
 .btn-primary:hover:not(:disabled) {
-  filter: brightness(1.1);
+  opacity: 0.92;
 }
 
 .btn-secondary {
@@ -940,8 +940,7 @@ body,
 .modal-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(3, 7, 18, 0.72);
-  backdrop-filter: blur(4px);
+  background: rgba(3, 7, 18, 0.82);
   display: flex;
   justify-content: flex-end;
   z-index: 50;
@@ -1446,8 +1445,7 @@ input[type="checkbox"]:focus-visible {
 /* Collapsibles */
 .collapse {
   display: grid;
-  grid-template-rows: 0fr;
-  transition: grid-template-rows var(--dur-slow) var(--ease-out);
+  grid-template-rows: 1fr;
 }
 .collapse.is-open {
   grid-template-rows: 1fr;
@@ -1512,9 +1510,6 @@ input[type="checkbox"]:focus-visible {
 }
 
 /* Lists, rows, cards appearing */
-.threat-list > *,
-.data-table tbody tr,
-.resource-list > *,
 .category-grid > *,
 .watch-profiles > *,
 .watch-activity > *,
@@ -1523,18 +1518,6 @@ input[type="checkbox"]:focus-visible {
 .list-in {
   animation: vigil-rise-in var(--dur-med) var(--ease-out) both;
 }
-.threat-list > *:nth-child(2),
-.data-table tbody tr:nth-child(2),
-.resource-list > *:nth-child(2),
-.watch-profiles > *:nth-child(2) { animation-delay: 25ms; }
-.threat-list > *:nth-child(3),
-.data-table tbody tr:nth-child(3),
-.resource-list > *:nth-child(3),
-.watch-profiles > *:nth-child(3) { animation-delay: 50ms; }
-.threat-list > *:nth-child(n + 4),
-.data-table tbody tr:nth-child(n + 4),
-.resource-list > *:nth-child(n + 4),
-.watch-profiles > *:nth-child(n + 4) { animation-delay: 70ms; }
 
 .clickable-row,
 .category-card,
@@ -1545,9 +1528,7 @@ input[type="checkbox"]:focus-visible {
 .category-card:hover {
   transform: translateY(-2px);
 }
-.clickable-row:hover {
-  transform: translateX(2px);
-}
+
 
 /* Quarantine / restore: card leaves smoothly */
 .threat-card.is-leaving,
@@ -1564,8 +1545,7 @@ input[type="checkbox"]:focus-visible {
   transform-origin: left center;
   transition: transform var(--dur-slow) var(--ease-out);
 }
-.progress-panel,
-.progress-panel + * {
+.progress-panel {
   animation: vigil-rise-in var(--dur-med) var(--ease-out) both;
 }
 .pulse-dot.active {
@@ -1591,7 +1571,7 @@ input[type="checkbox"]:focus-visible {
   border-radius: 10px;
   background: #161b22;
   border: 1px solid rgba(239, 68, 68, 0.5);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
   font-size: 12px;
   opacity: 0;
   transform: translateY(12px) scale(0.97);
@@ -1786,6 +1766,7 @@ input[type="checkbox"]:focus-visible {
     transition-delay: 0ms !important;
   }
   .pulse-dot.active { animation: none !important; }
+  *, *::before, *::after { animation-iteration-count: 1 !important; scroll-behavior: auto !important; }
 }
 
 /* Family Tree (lineage) */
@@ -2018,7 +1999,7 @@ input[type="checkbox"]:focus-visible {
   89%, 100% { transform: translateX(0); }
 }
 .sentry-eye-stack.is-on .sentry-pupil {
-  animation: sentry-glance 6.4s var(--ease-in-out) infinite;
+  animation: sentry-glance 6.4s var(--ease-in-out) 2;
   transform-box: fill-box;
 }
 .sentry-eye-stack:not(.is-on) .sentry-pupil {
@@ -2613,7 +2594,7 @@ input[type="checkbox"]:focus-visible {
   background: rgba(16, 185, 129, 0.14);
   color: #6ee7b7;
   border: 1px solid rgba(16, 185, 129, 0.35);
-  transition: transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out), background var(--dur-med) var(--ease-out);
+  transition: transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
 }
 .btn-allow-watch:hover:not(:disabled) {
   background: rgba(16, 185, 129, 0.24);
@@ -2635,7 +2616,6 @@ input[type="checkbox"]:focus-visible {
   border-radius: 9px;
   background: rgba(244, 63, 94, 0.07);
   border: 1px solid rgba(244, 63, 94, 0.24);
-  animation: vigilSlideFade var(--dur-med) var(--ease-out) both;
 }
 .harm-reasons-head {
   font-size: 11px;
@@ -2728,3 +2708,29 @@ input[type="checkbox"]:focus-visible {
   from { opacity: 0; transform: translateY(4px); }
   to { opacity: 1; transform: none; }
 }
+
+/* Rendering performance */
+.collapse.is-open .collapse-content {
+  animation: vigilSlideFade var(--dur-med) var(--ease-out) backwards;
+}
+.view-anim { animation-fill-mode: backwards; }
+.nav-sentry:hover .sentry-eye-stack.is-on .sentry-pupil { animation-name: sentry-glance-again; animation-iteration-count: 1; }
+@keyframes sentry-glance-again {
+  0%, 10% { transform: translateX(0); }
+  14%, 35% { transform: translateX(-2.4px); }
+  39%, 55% { transform: translateX(0); }
+  59%, 80% { transform: translateX(2.4px); }
+  84%, 100% { transform: translateX(0); }
+}
+.threat-card, .class-card, .quarantine-card { contain: layout style; }
+.pager {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 0;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+.pager-info { font-variant-numeric: tabular-nums; }

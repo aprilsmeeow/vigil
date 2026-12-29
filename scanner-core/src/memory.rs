@@ -33,6 +33,11 @@ const ANTICHEAT_MARKERS: &[&str] = &[
     "faceit",
     "xigncode",
     "x3.xem",
+    "anticheat",
+    "anti-cheat",
+    "gameguard",
+    "mhyprot",
+    "robloxplayerbeta",
 ];
 
 const PROTECTED_GAMES: &[&str] = &[
@@ -43,6 +48,17 @@ const PROTECTED_GAMES: &[&str] = &[
     "r5apex.exe",
     "cs2.exe",
     "rainbowsix.exe",
+    "robloxplayerbeta.exe",
+    "league of legends.exe",
+    "gta5.exe",
+    "gta5_enhanced.exe",
+    "cod.exe",
+    "tslgame.exe",
+    "rustclient.exe",
+    "dayz_x64.exe",
+    "destiny2.exe",
+    "overwatch.exe",
+    "deadbydaylight-win64-shipping.exe",
 ];
 
 const PROTECTED_SYSTEM_PROCS: &[&str] = &[
@@ -158,7 +174,9 @@ pub fn analyze_memory_region(
 
     // 1. Unbacked executable private memory (shellcode / reflective DLL)
     if is_unbacked && region.is_executable {
-        score += 55;
+        // JIT compilers (browsers, Electron, .NET, Java) create this routinely, so it is
+        // context only and never a finding by itself.
+        score += 20;
         indicators.push(format!(
             "Unbacked executable private memory at 0x{:016X} ({}, {} bytes)",
             region.base_address, region.protection, region.region_size
@@ -174,7 +192,7 @@ pub fn analyze_memory_region(
 
     // 2. RWX region
     if region.is_rwx {
-        score += 30;
+        score += 10;
         indicators.push(format!(
             "PAGE_EXECUTE_READWRITE (RWX) memory region at 0x{:016X}",
             region.base_address
@@ -191,7 +209,7 @@ pub fn analyze_memory_region(
         && &region.bytes[0..2] == b"MZ"
         && parse_pe(&region.bytes).is_some();
     if is_unbacked && has_mz_pe {
-        score += 35;
+        score += 50;
         indicators.push(
             "Valid MZ/PE image header discovered in unbacked private memory (reflective DLL / manual-mapped PE)"
                 .to_string(),
@@ -233,8 +251,10 @@ pub fn analyze_memory_region(
 
     // 5. Static signature + YARA scan over memory bytes
     let synthetic_path = Path::new("memory_region.bin");
-    if let Some(hit) = analyze_bytes_with_yara(synthetic_path, &region.bytes, yara) {
-        score = score.saturating_add(45);
+    let hit = analyze_bytes_with_yara(synthetic_path, &region.bytes, yara)
+        .filter(|h| h.verdict == ThreatVerdict::Harmful);
+    if let Some(hit) = hit {
+        score = score.saturating_add(60);
         kind = hit.classification.kind;
         if family.is_none() {
             family = hit.classification.family;
@@ -271,13 +291,19 @@ pub fn analyze_memory_region(
         &AuthenticodeInfo::default(),
     );
 
+    let lead = indicators
+        .iter()
+        .find(|i| !i.starts_with("Unbacked") && !i.starts_with("PAGE_EXECUTE"))
+        .or(indicators.first())
+        .cloned()
+        .unwrap_or_default();
     let description = format!(
         "In-memory anomaly in {} (PID {}) at {} ({}): {}.",
         region.process_name,
         region.pid,
         base_hex,
         region.protection,
-        indicators.first().cloned().unwrap_or_default()
+        lead
     );
 
     let sha256 = sha256_hex(&region.bytes);
@@ -677,7 +703,10 @@ fn run_windows_memory_scan(
                                         disk_image_bytes: None,
                                     };
                                     if let Some(det) = analyze_memory_region(&input, yara) {
-                                        detections.push(det);
+                                        let same = detections.iter().filter(|d: &&Detection| d.memory_info.as_ref().is_some_and(|m| m.pid == input.pid)).count();
+                                        if same < 3 {
+                                            detections.push(det);
+                                        }
                                     }
                                 }
                             }

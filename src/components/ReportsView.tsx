@@ -1,3 +1,4 @@
+import { Pager, usePaged } from "./Pager";
 import { useState } from "react";
 import { FileText, FileDown, CheckCircle2 } from "lucide-react";
 import { exportReport } from "../api";
@@ -19,6 +20,7 @@ function formatDate(iso: string): string {
 export function ReportsView({ history, onInspectScan }: ReportsViewProps) {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const paged = usePaged(history, 20);
 
   const handleExport = async (scanId: string, format: "html" | "pdf") => {
     const key = `${scanId}-${format}`;
@@ -77,7 +79,7 @@ export function ReportsView({ history, onInspectScan }: ReportsViewProps) {
                 </tr>
               </thead>
               <tbody>
-                {history.map((scan) => {
+                {paged.items.map((scan) => {
                   const startupFlagged = (scan.startup_audit ?? []).filter((s) => s.suspicious).length;
                   return (
                     <tr key={scan.id}>
@@ -130,6 +132,7 @@ export function ReportsView({ history, onInspectScan }: ReportsViewProps) {
                 })}
               </tbody>
             </table>
+            <Pager paged={paged} />
           </div>
         )}
       </section>

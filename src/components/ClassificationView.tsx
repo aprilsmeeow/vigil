@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { Pager, usePaged, orEmpty } from "./Pager";
+import { useMemo, useState } from "react";
 import { ShieldOff, Crosshair, Package, ShieldCheck, Eye } from "lucide-react";
 import type { ClassificationKind, Detection, ScanRecord } from "../types";
 
@@ -38,18 +39,17 @@ export function ClassificationView({
   onInspectResources,
 }: ClassificationViewProps) {
   const [filter, setFilter] = useState<ClassificationKind | "all">("all");
-  const detections = activeScan?.detections ?? [];
-
-  const counts: Record<ClassificationKind, number> = {
-    malicious: detections.filter((d) => d.classification.kind === "malicious").length,
-    cheat_loader: detections.filter((d) => d.classification.kind === "cheat_loader").length,
-    obfuscated_packed: detections.filter((d) => d.classification.kind === "obfuscated_packed").length,
-  };
-
-  const filtered =
-    filter === "all"
-      ? detections
-      : detections.filter((d) => d.classification.kind === filter);
+  const detections = orEmpty(activeScan?.detections);
+  const counts = useMemo(() => {
+    const c: Record<ClassificationKind, number> = { malicious: 0, cheat_loader: 0, obfuscated_packed: 0 };
+    for (const d of detections) c[d.classification.kind]++;
+    return c;
+  }, [detections]);
+  const filtered = useMemo(
+    () => (filter === "all" ? detections : detections.filter((d) => d.classification.kind === filter)),
+    [detections, filter]
+  );
+  const paged = usePaged(filtered, 20, (activeScan?.id ?? "") + filter);
 
   return (
     <div className="view-stack">
@@ -116,7 +116,8 @@ export function ClassificationView({
         </div>
       ) : (
         <div className="threat-list">
-          {filtered.map((det) => (
+          <Pager paged={paged} />
+          {paged.items.map((det) => (
             <article key={det.id} className="card class-card">
               <div className="threat-top">
                 <div className="threat-badges">
@@ -177,6 +178,7 @@ export function ClassificationView({
               </div>
             </article>
           ))}
+          <Pager paged={paged} anchor />
         </div>
       )}
     </div>

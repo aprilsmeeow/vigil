@@ -247,6 +247,9 @@ impl ScanController {
 fn build_options(data_dir: &Path, vault_dir: &Path, req: &ScanRequest, custom: Option<PathBuf>) -> ScanOptions {
     let settings = SettingsStore::new(data_dir).and_then(|s| s.load()).unwrap_or_default();
     let mut o = ScanOptions::for_folder("", vec![vault_dir.to_path_buf()]);
+    if cfg!(windows) {
+        o.exclude_dirs.push(data_dir.to_path_buf());
+    }
     o.yara_engine = Some(YaraEngine::shared(&settings.yara_rule_folders));
     o.allowlist = AllowlistStore::new(data_dir).and_then(|s| s.list()).unwrap_or_default();
     o.include_startup_audit = true;
@@ -270,7 +273,9 @@ fn build_options(data_dir: &Path, vault_dir: &Path, req: &ScanRequest, custom: O
         _ => {
             o.target_paths = default_full_scan_targets();
             let names: Vec<String> = o.target_paths.iter().map(|p| p.to_string_lossy().to_string()).collect();
-            o.label = format!("Full System Scan ({})", names.join(", "));
+            o.label = format!("Full System Scan (all fixed drives: {})", names.join(", "));
+            let skip = crate::scanner::full_scan_exclusions(&o.target_paths);
+            o.exclude_dirs.extend(skip);
             o.scan_mode = "full".into();
         }
     }

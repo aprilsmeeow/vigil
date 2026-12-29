@@ -211,13 +211,14 @@ pub fn evaluate_driver_entry(raw: RawDriverEntry, db: &LolDriversDb) -> DriverAu
     let mut sha256 = raw.synthetic_sha256.clone();
     let mut signature = raw.synthetic_signature.clone().unwrap_or_default();
 
+    let low_name = raw.name.to_ascii_lowercase();
+    let mut outside = false;
+    let mut missing = false;
     if let Some(ref fp) = raw.file_path {
         let norm = fp.replace('/', "\\").to_ascii_lowercase();
-        let in_sys32_drivers = norm.contains("\\windows\\system32\\drivers\\")
-            || norm.starts_with("system32\\drivers\\");
-        if !in_sys32_drivers {
-            flags.push("Driver resides outside Windows\\System32\\drivers".to_string());
-        }
+        // Kernel images legitimately live in System32 itself and in DriverStore too.
+        let in_system = norm.contains("\\windows\\system32\\") || norm.starts_with("system32\\");
+        outside = !in_system;
 
         let p = Path::new(fp);
         if p.exists() && p.is_file() {
@@ -229,12 +230,21 @@ pub fn evaluate_driver_entry(raw: RawDriverEntry, db: &LolDriversDb) -> DriverAu
                 }
             }
         } else if raw.synthetic_sha256.is_none() {
-            flags.push("Driver .sys file is missing on disk".to_string());
+            missing = true;
         } else {
             file_exists = true;
         }
     } else {
         flags.push("Driver image path could not be resolved".to_string());
+    }
+
+    // A validly signed driver outside System32 is normal for many vendors.
+    if outside && signature.status != SignatureStatus::Trusted {
+        flags.push("Driver resides outside Windows\\System32\\drivers".to_string());
+    }
+    // dump_*.sys are in-memory crash-dump aliases; stale unloaded services are harmless leftovers.
+    if missing && raw.is_loaded && !low_name.starts_with("dump_") {
+        flags.push("Driver .sys file is missing on disk".to_string());
     }
 
     if matches!(
@@ -247,13 +257,22 @@ pub fn evaluate_driver_entry(raw: RawDriverEntry, db: &LolDriversDb) -> DriverAu
     let mut is_loldriver = false;
     let mut loldriver_family = None;
     if let Some(m) = db.match_driver(sha256.as_deref(), &raw.name) {
-        is_loldriver = true;
-        loldriver_family = Some(m.family.clone());
-        flags.push(format!("LOLDrivers vulnerable/BYOVD match: {}", m.family));
+        let exact = sha256.as_deref().is_some_and(|h| h.eq_ignore_ascii_case(&m.sha256));
+        if exact || m.sha256.is_empty() {
+            is_loldriver = true;
+            loldriver_family = Some(m.family.clone());
+            flags.push(format!("LOLDrivers vulnerable/BYOVD match: {}", m.family));
+        } else if file_exists && signature.status != SignatureStatus::Trusted {
+            // Same name, different build: usually a patched vendor driver.
+            flags.push(format!("Shares a name with a known vulnerable driver ({})", m.family));
+        }
     }
 
-    let low_name = raw.name.to_ascii_lowercase();
-    if KNOWN_CHEAT_DRIVER_NAMES.iter().any(|k| low_name.contains(k)) && !is_loldriver {
+    if KNOWN_CHEAT_DRIVER_NAMES.iter().any(|k| low_name == *k || (*k == "kdmapper" && low_name.contains(k)))
+        && !is_loldriver
+        && file_exists
+        && flags.iter().all(|f| !f.starts_with("Shares a name"))
+    {
         flags.push("Known kdmapper / cheat-abused vulnerable driver name".to_string());
     }
 
@@ -484,19 +503,22 @@ pub fn preview_fixture_drivers(sandbox_root: Option<&Path>) -> Vec<RawDriverEntr
     ]
 }
 
-#[cfg(windows)]
-fn resolve_driver_path(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("\\SystemRoot\\") {
-        return format!("C:\\Windows\\{}", rest);
+/// Turn a kernel or service image path into a normal Win32 path.
+pub fn resolve_driver_path(raw: &str, windir: &str) -> String {
+    let t = raw.trim().trim_matches('"');
+    let low = t.to_ascii_lowercase();
+    for pre in ["\\systemroot\\", "%systemroot%\\", "%windir%\\"] {
+        if low.starts_with(pre) {
+            return format!("{}\\{}", windir, &t[pre.len()..]);
+        }
     }
-    if let Some(rest) = trimmed.strip_prefix("\\??\\") {
+    if let Some(rest) = t.strip_prefix("\\??\\") {
         return rest.to_string();
     }
-    if trimmed.to_ascii_lowercase().starts_with("system32\\") {
-        return format!("C:\\Windows\\{}", trimmed);
+    if low.starts_with("system32\\") || low.starts_with("syswow64\\") {
+        return format!("{}\\{}", windir, t);
     }
-    trimmed.to_string()
+    t.to_string()
 }
 
 #[cfg(windows)]
@@ -509,6 +531,11 @@ fn collect_windows_drivers() -> Vec<RawDriverEntry> {
         SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_DRIVER, SERVICE_STATE_ALL,
     };
 
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let services = crate::startup::registry::Key::open(
+        crate::startup::registry::HKEY_LOCAL_MACHINE,
+        "SYSTEM\\CurrentControlSet\\Services",
+    );
     let mut out = Vec::new();
     let mut seen_names = std::collections::HashSet::new();
 
@@ -532,7 +559,7 @@ fn collect_windows_drivers() -> Vec<RawDriverEntry> {
                     let raw_path = OsString::from_wide(&name_buf[..len])
                         .to_string_lossy()
                         .to_string();
-                    let resolved = resolve_driver_path(&raw_path);
+                    let resolved = resolve_driver_path(&raw_path, &windir);
                     let fname = Path::new(&resolved)
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -588,7 +615,7 @@ fn collect_windows_drivers() -> Vec<RawDriverEntry> {
                         buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW,
                         services_returned as usize,
                     );
-                    for svc in slice.iter().take(256) {
+                    for svc in slice.iter().take(2048) {
                         if !svc.lpServiceName.is_null() {
                             let mut l = 0;
                             while *svc.lpServiceName.add(l) != 0 && l < 256 {
@@ -600,11 +627,23 @@ fn collect_windows_drivers() -> Vec<RawDriverEntry> {
                             ))
                             .to_string_lossy()
                             .to_string();
-                            let sys_guess = format!("{}.sys", svc_name);
-                            if !seen_names.contains(&sys_guess.to_ascii_lowercase()) {
-                                let candidate =
-                                    format!("C:\\Windows\\System32\\drivers\\{}", sys_guess);
-                                let is_running = svc.ServiceStatusProcess.dwCurrentState == 4;
+                            let image = services
+                                .as_ref()
+                                .and_then(|k| k.child(&svc_name))
+                                .and_then(|k| k.any_string_value("ImagePath"))
+                                .filter(|v| !v.trim().is_empty())
+                                .unwrap_or_else(|| format!("System32\\drivers\\{}.sys", svc_name));
+                            let candidate = resolve_driver_path(&image, &windir);
+                            let sys_guess = Path::new(&candidate)
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or(&svc_name)
+                                .to_string();
+                            let is_running = svc.ServiceStatusProcess.dwCurrentState == 4;
+                            // Windows registers many drivers whose files were never installed.
+                            if (is_running || Path::new(&candidate).is_file())
+                                && seen_names.insert(sys_guess.to_ascii_lowercase())
+                            {
                                 out.push(RawDriverEntry {
                                     name: sys_guess,
                                     service_name: Some(svc_name),

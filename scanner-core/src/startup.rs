@@ -41,16 +41,15 @@ fn evaluate_with_prior(raw: RawStartupEntry, prior: Option<&StartupItem>) -> Sta
         flags.push("Encoded or hidden PowerShell command".to_string());
     }
 
-    let target_str = raw
-        .target_path
-        .clone()
-        .or_else(|| extract_executable_path(&raw.command));
+    let target_str = resolve_target(&raw);
+    let mut in_appdata = false;
     let mut target_exists = false;
     let mut signature = AuthenticodeInfo::default();
     let mut detection_summary = None;
 
     if let Some(ref tp) = target_str {
         let norm = tp.replace('/', "\\").to_ascii_lowercase();
+        in_appdata = norm.contains("\\appdata\\") && !norm.contains("\\temp\\") && !norm.contains("\\downloads\\");
         if norm.contains("\\temp\\")
             || norm.contains("\\appdata\\")
             || norm.contains("\\downloads\\")
@@ -79,7 +78,11 @@ fn evaluate_with_prior(raw: RawStartupEntry, prior: Option<&StartupItem>) -> Sta
                 ) {
                     flags.push(format!("Unsigned or invalid signature ({:?})", signature.status));
                 }
-                if let Some(hit) = analyze_bytes(p, &bytes) {
+                let hit = if crate::selfguard::is_own_path(p) { None } else { analyze_bytes(p, &bytes) };
+                if let Some(hit) = hit.filter(|h| {
+                    matches!(h.verdict, crate::models::ThreatVerdict::Harmful | crate::models::ThreatVerdict::Suspicious)
+                        && crate::rules::survives_trust(h, p, &signature)
+                }) {
                     flags.push(format!(
                         "Static scan flagged as {} ({}%)",
                         hit.classification.kind.display_label(),
@@ -93,6 +96,20 @@ fn evaluate_with_prior(raw: RawStartupEntry, prior: Option<&StartupItem>) -> Sta
         }
     } else {
         flags.push("Could not resolve executable target path".to_string());
+    }
+
+    // Per-user apps such as Discord and Spotify install into AppData; that alone is normal
+    // when the binary is validly signed or is a shortcut in the Startup folder.
+    if in_appdata && (signature.status == SignatureStatus::Trusted || raw.source.contains("Startup Folder") && target_str.as_deref().is_some_and(|t| t.to_ascii_lowercase().ends_with(".lnk"))) {
+        flags.retain(|f| !f.starts_with("Target resides in"));
+    }
+
+    if raw.source.starts_with("Winlogon") {
+        let c = cmd_low.trim().trim_end_matches(',').trim();
+        let expected = if raw.name.eq_ignore_ascii_case("Shell") { "explorer.exe" } else { "userinit.exe" };
+        if c.contains(',') || !c.ends_with(expected) {
+            flags.push(format!("Winlogon {} differs from the Windows default ({})", raw.name, expected));
+        }
     }
 
     if raw.source.to_ascii_lowercase().contains("ifeo") {
@@ -124,8 +141,76 @@ pub fn extract_executable_path(command: &str) -> Option<String> {
             return Some(rest[..end].to_string());
         }
     }
-    let first = trimmed.split_whitespace().next()?;
-    Some(first.to_string())
+    // Unquoted paths may contain spaces: cut after the executable extension.
+    let low = trimmed.to_ascii_lowercase();
+    let mut best: Option<usize> = None;
+    for ext in [".exe", ".com", ".bat", ".cmd", ".scr", ".dll", ".vbs", ".ps1", ".lnk", ".cpl"] {
+        let mut from = 0;
+        while let Some(i) = low[from..].find(ext) {
+            let end = from + i + ext.len();
+            if matches!(low.as_bytes().get(end), None | Some(b' ' | b',' | b'\t' | b'/')) {
+                best = Some(best.map_or(end, |b| b.min(end)));
+                break;
+            }
+            from = end;
+        }
+    }
+    let path = match best {
+        Some(end) if low.contains('\\') || !low[..end].contains(' ') => &trimmed[..end],
+        _ => trimmed.split_whitespace().next()?,
+    };
+    Some(path.trim_end_matches(',').to_string())
+}
+
+fn expand_env(s: &str) -> String {
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(a) = rest.find('%') {
+        out.push_str(&rest[..a]);
+        let after = &rest[a + 1..];
+        let Some(b) = after.find('%') else {
+            out.push_str(&rest[a..]);
+            return out;
+        };
+        match std::env::var(&after[..b]) {
+            Ok(v) if b > 0 => {
+                out.push_str(&v);
+                rest = &after[b + 1..];
+            }
+            _ => {
+                out.push('%');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn resolve_target(raw: &RawStartupEntry) -> Option<String> {
+    let t = match &raw.target_path {
+        Some(t) => t.trim().trim_matches('"').to_string(),
+        None => extract_executable_path(&raw.command)?,
+    };
+    let t = expand_env(t.trim().trim_end_matches(','));
+    if cfg!(windows) {
+        let low = t.to_ascii_lowercase();
+        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        if low.starts_with("\\systemroot\\") || low.starts_with("\\??\\") || low.starts_with("system32\\") {
+            return Some(crate::drivers::resolve_driver_path(&t, &windir));
+        }
+        if !t.contains('\\') && !t.contains('/') {
+            let file = if Path::new(&t).extension().is_none() { format!("{}.exe", t) } else { t.clone() };
+            let mut dirs = vec![PathBuf::from(&windir).join("System32"), PathBuf::from(&windir)];
+            if let Some(p) = std::env::var_os("PATH") {
+                dirs.extend(std::env::split_paths(&p));
+            }
+            if let Some(found) = dirs.into_iter().map(|d| d.join(&file)).find(|c| c.is_file()) {
+                return Some(found.to_string_lossy().to_string());
+            }
+        }
+    }
+    Some(t)
 }
 
 /// Run the user-mode startup / persistence audit.
@@ -153,10 +238,7 @@ fn evaluate_entries(raw_entries: Vec<RawStartupEntry>) -> Vec<StartupItem> {
     raw_entries
         .into_iter()
         .map(|raw| {
-            let target = raw
-                .target_path
-                .clone()
-                .or_else(|| extract_executable_path(&raw.command));
+            let target = resolve_target(&raw);
             let key = target.map(|t| t.to_ascii_lowercase());
             let prior = key.as_ref().and_then(|k| seen.get(k));
             let item = evaluate_with_prior(raw, prior);
@@ -180,7 +262,7 @@ pub fn startup_target_paths(sandbox_root: Option<&Path>) -> Vec<String> {
     #[cfg(not(windows))]
     let raw = preview_fixture_startup_entries(sandbox_root);
     raw.into_iter()
-        .filter_map(|r| r.target_path.or_else(|| extract_executable_path(&r.command)))
+        .filter_map(|r| resolve_target(&r))
         .collect()
 }
 
@@ -232,7 +314,7 @@ pub fn preview_fixture_startup_entries(sandbox_root: Option<&Path>) -> Vec<RawSt
 }
 
 #[cfg(windows)]
-mod registry {
+pub(crate) mod registry {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
     use windows_sys::Win32::System::Registry::{
@@ -305,12 +387,20 @@ mod registry {
             out
         }
 
+        pub fn any_string_value(&self, value: &str) -> Option<String> {
+            self.read_string(value, true)
+        }
+
         pub fn string_value(&self, value: &str) -> Option<String> {
+            self.read_string(value, false)
+        }
+
+        fn read_string(&self, value: &str, expand: bool) -> Option<String> {
             let w = wide(value);
             let mut ty = 0u32;
             let mut len = 0u32;
             let rc = unsafe { RegQueryValueExW(self.0, w.as_ptr(), null(), &mut ty, null_mut(), &mut len) };
-            if rc != ERROR_SUCCESS || ty != REG_SZ || len == 0 || len > 1 << 20 {
+            if rc != ERROR_SUCCESS || !(ty == REG_SZ || (expand && ty == REG_EXPAND_SZ)) || len == 0 || len > 1 << 20 {
                 return None;
             }
             let mut data = vec![0u8; len as usize];
@@ -452,6 +542,9 @@ fn collect_folder_startup(dir: &Path, label: &str, out: &mut Vec<RawStartupEntry
                     .and_then(|n| n.to_str())
                     .unwrap_or("item")
                     .to_string();
+                if name.eq_ignore_ascii_case("desktop.ini") {
+                    continue;
+                }
                 let s = p.to_string_lossy().to_string();
                 out.push(RawStartupEntry {
                     name,

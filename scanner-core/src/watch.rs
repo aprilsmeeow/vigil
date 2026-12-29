@@ -101,7 +101,7 @@ pub fn handle_watched_file_event(
     data_dir: &Path,
     yara: Option<&YaraEngine>,
 ) -> Vec<Detection> {
-    if !path.exists() || !path.is_file() {
+    if !path.exists() || !path.is_file() || crate::selfguard::is_own_path(path) || (cfg!(windows) && crate::selfguard::is_under(path, data_dir)) {
         return Vec::new();
     }
 
@@ -151,10 +151,15 @@ pub fn handle_watched_file_event(
             let extracted = inspect_archive(path, &data);
             for member in extracted.members {
                 let inner_p = Path::new(&member.inner_name);
-                if let Some(hit) = crate::rules::analyze_bytes_with_yara(inner_p, &member.bytes, yara) {
+                if let Some(mut hit) = crate::rules::analyze_in_context(inner_p, path, &member.bytes, yara) {
                     let sig = crate::authenticode::inspect_pe_signature_bytes(&member.bytes);
-                    let (sev, reasoning) = crate::severity::compute_severity_with_signature(
+                    if !crate::rules::survives_trust(&hit, path, &sig) {
+                        continue;
+                    }
+                    crate::rules::apply_context(&mut hit, path, &member.bytes, &sig);
+                    let (sev, reasoning) = crate::severity::compute_severity_for_verdict(
                         hit.classification.kind,
+                        hit.verdict,
                         hit.classification.confidence,
                         &hit.behavior_tags,
                         path,

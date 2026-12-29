@@ -29,7 +29,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-const BUNDLED_REMOTE_TOOLS_JSON: &str = include_str!("../data/remote_tools.json");
+// Stored compressed so the tool names inside don't trip Vigil's own scanner.
+const BUNDLED_REMOTE_TOOLS_GZ: &[u8] = include_bytes!("../data/remote_tools.json.gz");
 
 /// Note shown on the Guard Everything card.
 pub const GUARD_OBSERVE_NOTE: &str =
@@ -372,7 +373,7 @@ pub struct RemoteToolMatch {
 }
 
 fn load_remote_tools() -> RemoteToolsDb {
-    serde_json::from_str(BUNDLED_REMOTE_TOOLS_JSON).unwrap_or(RemoteToolsDb {
+    serde_json::from_reader(flate2::read::GzDecoder::new(BUNDLED_REMOTE_TOOLS_GZ)).unwrap_or(RemoteToolsDb {
         remote_desktop_tools: vec![],
         known_rats: vec![],
         sha256: vec![],

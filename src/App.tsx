@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { pushProgress, setProgress } from "./progressStore";
 import { ViewSkeleton } from "./components/Skeleton";
 import {
   LayoutDashboard,
@@ -48,7 +49,6 @@ import type {
   Detection,
   QuarantineEntry,
   ScanMode,
-  ScanProgress,
   ScanRecord,
   ScanSchedule,
   ScheduleFrequency,
@@ -91,7 +91,6 @@ export function App() {
   const [customPath, setCustomPath] = useState("");
   const [activeToast, setActiveToast] = useState<ToastRecord | null>(null);
   const [isScanning, setIsScanning] = useState(false);
-  const [progress, setProgress] = useState<ScanProgress | null>(null);
   const [history, setHistory] = useState<ScanRecord[]>([]);
   const [selectedScanId, setSelectedScanId] = useState<string | null>(null);
   const [quarantinedItems, setQuarantinedItems] = useState<QuarantineEntry[]>([]);
@@ -180,7 +179,7 @@ export function App() {
     onScanProgress((p) => {
       if (finishedScanIds.current.has(p.scan_id)) return;
       if (activeScanId.current && activeScanId.current !== p.scan_id) return;
-      setProgress(p);
+      pushProgress(p);
     }).then(track).catch(() => {});
 
     onScanFailed((msg) => {
@@ -294,7 +293,18 @@ export function App() {
     return history.find((s) => s.id === selectedScanId) ?? history[0] ?? null;
   }, [history, selectedScanId]);
 
-  const activeThreatsCount = activeScan?.detections.length ?? 0;
+  const needsDetail = !!activeScan && activeScan.detections.length === 0 && activeScan.threats_found > 0;
+  const detailId = needsDetail ? activeScan!.id : null;
+  useEffect(() => {
+    if (!detailId) return;
+    getScanById(detailId)
+      .then((full) => {
+        if (full) setHistory((prev) => prev.map((r) => (r.id === full.id ? full : r)));
+      })
+      .catch((err) => setErrorMessage(String(err)));
+  }, [detailId]);
+
+  const activeThreatsCount = needsDetail ? activeScan!.threats_found : activeScan?.detections.length ?? 0;
 
   const handlePickFolder = async () => {
     try {
@@ -616,7 +626,6 @@ export function App() {
             onCancelScan={handleCancelScan}
             isScanning={isScanning}
             cancelling={cancelling}
-            progress={progress}
             history={history}
             selectedScanId={selectedScanId}
             onSelectScan={handleSelectScan}
@@ -633,7 +642,7 @@ export function App() {
           />
         )}
 
-        {initialLoading && view !== "dashboard" && view !== "watch" ? (
+        {(initialLoading && view !== "dashboard" && view !== "watch") || (needsDetail && (view === "threats" || view === "classification")) ? (
           <ViewSkeleton title={VIEW_TITLES[view]} />
         ) : (
         <>

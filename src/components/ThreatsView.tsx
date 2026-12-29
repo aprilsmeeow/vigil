@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { Pager, usePaged, orEmpty } from "./Pager";
+import { useMemo, useState } from "react";
 import { Skeleton } from "./Skeleton";
 import { createPortal } from "react-dom";
 import { Collapse, DUR, prefersReducedMotion, usePresence, useRetained } from "../motion";
@@ -177,6 +178,8 @@ export function ThreatsView({
   const [highlightId, setHighlightId] = useState<string | null>(null);
   const jumpToDetection = (id: string) => {
     setTab("detections");
+    const at = detections.findIndex((d) => d.id === id);
+    if (at >= 0) detPage.go(Math.floor(at / detPage.size));
     window.setTimeout(() => {
       const el = document.getElementById(`threat-${id}`);
       el?.scrollIntoView({ behavior: prefersReducedMotion() ? "auto" : "smooth", block: "center" });
@@ -185,7 +188,7 @@ export function ThreatsView({
     }, 30);
   };
 
-  const detections = (() => {
+  const detections = useMemo(() => {
     const raw = activeScan?.detections ?? [];
     const seen = new Set<string>();
     return raw.filter((d) => {
@@ -193,8 +196,11 @@ export function ThreatsView({
       seen.add(d.id);
       return true;
     });
-  })();
-  const archiveNotices = activeScan?.archive_notices ?? [];
+  }, [activeScan?.detections]);
+  const archiveNotices = orEmpty(activeScan?.archive_notices);
+  const detPage = usePaged(detections, 20, activeScan?.id);
+  const noticePage = usePaged(archiveNotices, 10, activeScan?.id);
+  const vaultPage = usePaged(quarantinedItems, 20);
 
   const handleConfirmQuarantine = async () => {
     if (!confirmDet) return;
@@ -302,7 +308,8 @@ export function ThreatsView({
           </div>
         ) : (
           <div className="threat-list">
-            {detections.map((det) => {
+            <Pager paged={detPage} />
+            {detPage.items.map((det) => {
               const isExpanded = expandedReasoning[det.id] ?? false;
               const sr = det.severity_reasoning;
               const sig = signatureBadge(det.signature);
@@ -601,12 +608,13 @@ export function ThreatsView({
                 </article>
               );
             })}
+            <Pager paged={detPage} anchor />
 
             {archiveNotices.length > 0 && (
               <div className="card">
                 <div className="indicator-heading">Archive Inspection Notes ({archiveNotices.length})</div>
                 <div className="resource-list">
-                  {archiveNotices.map((n, i) => (
+                  {noticePage.items.map((n, i) => (
                     <div key={i} className="resource-card">
                       <div className="resource-card-top">
                         <span className="mono-inline">{n.archive_path}</span>
@@ -616,6 +624,7 @@ export function ThreatsView({
                     </div>
                   ))}
                 </div>
+                <Pager paged={noticePage} />
               </div>
             )}
           </div>
@@ -672,7 +681,8 @@ export function ThreatsView({
               </div>
             </div>
           )}
-          {quarantinedItems.map((item) => (
+          <Pager paged={vaultPage} />
+          {vaultPage.items.map((item) => (
             <article key={item.id} className={leavingIds[item.id] ? "card quarantine-card is-leaving" : "card quarantine-card"}>
               <div className="threat-top">
                 <div className="threat-badges">
@@ -728,6 +738,7 @@ export function ThreatsView({
               </div>
             </article>
           ))}
+          <Pager paged={vaultPage} anchor />
         </div>
       )}
 

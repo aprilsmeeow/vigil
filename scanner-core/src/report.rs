@@ -128,7 +128,7 @@ pub fn generate_html_report(record: &ScanRecord) -> String {
 <body>
 <div class='wrap'>
   <h1>Vigil Scan Report</h1>
-  <div class='sub'>Scan-Only Static Analysis · Mode: {mode} · Completed: {done} · Target: {target}</div>
+  <div class='sub'>Scan-Only Static Analysis · Mode: {mode} · Completed: {done} · Target: {target}{scope}</div>
   <div class='stats'>
     <div class='stat'><div class='k'>Files Scanned</div><div class='v'>{files}</div></div>
     <div class='stat'><div class='k'>Threats Found</div><div class='v'>{threats}</div></div>
@@ -146,6 +146,7 @@ pub fn generate_html_report(record: &ScanRecord) -> String {
         mode = esc_html(&record.scan_mode),
         done = esc_html(&record.completed_at),
         target = esc_html(&record.target_path),
+        scope = if record.scan_mode == "full" { format!("<br>Scope: {}", esc_html(crate::scanner::FULL_SCAN_SCOPE_NOTE)) } else { String::new() },
         files = record.files_scanned,
         threats = record.threats_found,
         suppressed = record.suppressed_count,
@@ -174,6 +175,9 @@ pub fn generate_pdf_report(record: &ScanRecord) -> Vec<u8> {
         false,
     ));
     lines.push((format!("Target: {}", record.target_path), false));
+    if record.scan_mode == "full" {
+        lines.push((format!("Scope: {}", crate::scanner::FULL_SCAN_SCOPE_NOTE), false));
+    }
     lines.push((
         format!(
             "Files Scanned: {}  |  Threats Found: {}  |  Allowlisted: {}  |  Duration: {} ms",

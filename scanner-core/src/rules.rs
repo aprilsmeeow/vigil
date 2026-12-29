@@ -3,16 +3,119 @@
 //! - Malicious (viruses, trojans, stealers, droppers, EICAR, script cradles)
 //! - CheatLoader (DLL injectors, manual mappers, game-memory trainers, anti-cheat bypass loaders)
 //! - ObfuscatedPacked (Themida, WinLicense, VMProtect, UPX, Enigma, high-entropy packed PE)
+//!
+//! Heuristics only run on executables and scripts, and generic indicators only count in
+//! combination. Other file types get hash, EICAR and user-supplied YARA checks only.
 
-use crate::models::{CheatHarmReason, ClassificationDetail, ClassificationKind, ThreatVerdict};
-use crate::yara::YaraEngine;
+use crate::models::{
+    AuthenticodeInfo, CheatHarmReason, ClassificationDetail, ClassificationKind, SignatureStatus,
+    ThreatVerdict,
+};
 use crate::pe::{extract_ascii_strings, extract_utf16le_strings, parse_pe, shannon_entropy, PeInfo};
-use std::collections::HashSet;
+use crate::yara::YaraEngine;
+use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 
-pub const EICAR_SIGNATURE: &[u8] =
-    b"X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*";
+/// EICAR test string, XOR-masked so Vigil's own binary never carries it in plain text.
+const EICAR_MASKED: [u8; 68] = [2, 111, 21, 123, 10, 127, 26, 27, 10, 1, 110, 6, 10, 0, 2, 111, 110, 114, 10, 4, 115, 109, 25, 25, 115, 109, 39, 126, 31, 19, 25, 27, 8, 119, 9, 14, 27, 20, 30, 27, 8, 30, 119, 27, 20, 14, 19, 12, 19, 8, 15, 9, 119, 14, 31, 9, 14, 119, 28, 19, 22, 31, 123, 126, 18, 113, 18, 112];
 
+pub fn eicar_signature() -> &'static [u8] {
+    static S: OnceLock<Vec<u8>> = OnceLock::new();
+    S.get_or_init(|| EICAR_MASKED.iter().map(|b| std::hint::black_box(*b) ^ 0x5A).collect())
+}
+
+#[cfg(test)]
+pub static EICAR_SIGNATURE: std::sync::LazyLock<&'static [u8]> = std::sync::LazyLock::new(eicar_signature);
+
+/// Indicator strings are stored compressed for the same reason.
+const INDICATORS_GZ: &[u8] = include_bytes!("../data/indicators.txt.gz");
+
+struct Indicators {
+    words: Vec<String>,
+    whole: Vec<bool>,
+    ac: aho_corasick::AhoCorasick,
+    /// pattern -> (indicator, is_wide)
+    map: Vec<(usize, bool)>,
+}
+
+fn indicators() -> &'static Indicators {
+    static I: OnceLock<Indicators> = OnceLock::new();
+    I.get_or_init(|| {
+        let mut s = String::new();
+        let _ = flate2::read::GzDecoder::new(INDICATORS_GZ).read_to_string(&mut s);
+        let (mut words, mut whole, mut pats, mut map) = (vec![], vec![], vec![], vec![]);
+        for (i, line) in s.lines().enumerate() {
+            let w = line.strip_prefix('~').unwrap_or(line).to_string();
+            whole.push(line.starts_with('~'));
+            pats.push(w.as_bytes().to_vec());
+            map.push((i, false));
+            pats.push(w.bytes().flat_map(|b| [b, 0]).collect());
+            map.push((i, true));
+            words.push(w);
+        }
+        let ac = aho_corasick::AhoCorasick::builder().ascii_case_insensitive(true).build(&pats).expect("indicator index");
+        Indicators { words, whole, ac, map }
+    })
+}
+
+struct Facts {
+    seen: Vec<bool>,
+    concrete_webhook: bool,
+    concrete_telegram: bool,
+}
+
+fn digits_after(d: &[u8], at: usize, wide: bool) -> usize {
+    let step = if wide { 2 } else { 1 };
+    (at..d.len()).step_by(step).take(24).take_while(|&i| d[i].is_ascii_digit()).count()
+}
+
+impl Facts {
+    fn collect(data: &[u8]) -> Facts {
+        let ind = indicators();
+        let mut f = Facts { seen: vec![false; ind.words.len()], concrete_webhook: false, concrete_telegram: false };
+        for m in ind.ac.find_overlapping_iter(data) {
+            let (i, wide) = ind.map[m.pattern().as_usize()];
+            let w = ind.words[i].as_str();
+            if w.ends_with("/webhooks/") && digits_after(data, m.end(), wide) >= 15 {
+                f.concrete_webhook = true;
+            } else if w.ends_with("telegram.org/bot") && digits_after(data, m.end(), wide) >= 8 {
+                f.concrete_telegram = true;
+            }
+            if f.seen[i] {
+                continue;
+            }
+            if ind.whole[i] {
+                let step = if wide { 2 } else { 1 };
+                let word = |p: usize| data[p].is_ascii_alphanumeric() && (!wide || data.get(p + 1) == Some(&0));
+                if (m.start() >= step && word(m.start() - step)) || (m.end() < data.len() && word(m.end())) {
+                    continue;
+                }
+            }
+            f.seen[i] = true;
+        }
+        f
+    }
+    fn any(&self, ids: &[usize]) -> bool {
+        ids.iter().any(|&i| self.seen[i])
+    }
+    fn first(&self, ids: &[usize]) -> Option<&'static str> {
+        ids.iter().find(|&&i| self.seen[i]).map(|&i| indicators().words[i].as_str())
+    }
+    fn hits(&self, ids: &[usize]) -> Vec<&'static str> {
+        ids.iter().filter(|&&i| self.seen[i]).map(|&i| indicators().words[i].as_str()).collect()
+    }
+}
+
+#[derive(Default)]
+struct Harm(Vec<CheatHarmReason>);
+impl Harm {
+    fn push(&mut self, cat: &str, summary: &str, evidence: String, sev: &str) {
+        if !self.0.iter().any(|h| h.category == cat) {
+            self.0.push(CheatHarmReason { category: cat.into(), summary: summary.into(), evidence, severity: sev.into() });
+        }
+    }
+}
 #[derive(Debug, Clone)]
 pub struct BehaviorTag {
     pub tag: &'static str,
@@ -41,353 +144,154 @@ fn confidence_band(score: u8) -> String {
     }
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
+
+fn norm_path(path: &Path) -> String {
+    format!("\\{}", path.to_string_lossy().replace('/', "\\").to_ascii_lowercase().trim_start_matches('\\'))
+}
+
+fn ext_of(norm: &str) -> &str {
+    let name = norm.rsplit('\\').next().unwrap_or("");
+    name.rsplit_once('.').map(|(_, e)| e).unwrap_or("")
+}
+
+fn any_in(hay: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|n| hay.contains(n))
+}
+
+/// Places where scripts are ordinary library or web content.
+fn is_library_location(norm: &str) -> bool {
+    any_in(norm, &[
+        "\\site-packages\\", "\\dist-packages\\", "\\node_modules\\", "\\__pycache__\\", "\\extensions\\",
+        "\\wwwroot\\", "\\windowsapps\\", "\\windowspowershell\\v1.0\\modules\\", "\\powershell\\7\\modules\\",
+        "\\solutionpackages\\", "\\resources\\app\\", "\\resources\\app.asar.unpacked\\", "\\code cache\\", "\\cache_data\\",
+    ])
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum FileClass { Pe, Script, Other }
+
+fn classify_file(norm: &str, data: &[u8], is_pe: bool) -> FileClass {
+    if is_pe {
+        return FileClass::Pe;
+    }
+    if is_library_location(norm) {
+        return FileClass::Other;
+    }
+    match ext_of(norm) {
+        "ps1" | "psm1" | "bat" | "cmd" | "vbs" | "vbe" | "jse" | "wsf" | "wsh" | "hta" | "sct" | "lnk" | "au3" | "ahk" => FileClass::Script,
+        // Large .js/.py files are nearly always web bundles or applications.
+        "js" if data.len() <= 512 * 1024 => FileClass::Script,
+        "py" | "pyw" if data.len() <= 1024 * 1024 => FileClass::Script,
+        _ => FileClass::Other,
+    }
+}
+
+/// Community rules additionally cover a few delivery formats.
+fn community_rules_apply(class: FileClass, norm: &str, data: &[u8]) -> bool {
+    if class != FileClass::Other {
+        return true;
+    }
+    if is_library_location(norm) {
         return false;
     }
-    memchr::memmem::find(haystack, needle).is_some()
+    match ext_of(norm) {
+        "exe" | "dll" | "sys" | "scr" | "cpl" | "ocx" | "com" | "pif" | "msi" | "chm" | "one" | "rtf" | "doc" | "docm"
+        | "xls" | "xlsm" | "xll" | "php" | "aspx" | "asp" | "jsp" | "jspx" | "reg" | "url" | "scf" | "inf" => true,
+        "bin" | "dat" | "tmp" => data.len() <= 8 * 1024 * 1024 && !any_in(norm, &["\\cache", "\\user data\\", "\\ebwebview\\", "\\code cache"]),
+        _ => false,
+    }
 }
 
-fn is_script_extension(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref(),
-        Some("ps1" | "bat" | "cmd" | "vbs" | "js" | "jse" | "hta" | "wsf" | "py" | "sh")
-    )
+fn path_words(norm: &str) -> Vec<&str> {
+    norm.split(|c: char| !c.is_ascii_alphanumeric()).filter(|w| !w.is_empty()).collect()
 }
 
-fn is_executable_or_library(path: &Path) -> bool {
-    matches!(
-        path.extension()
-            .and_then(|e| e.to_str())
-            .map(|s| s.to_ascii_lowercase())
-            .as_deref(),
-        Some("exe" | "dll" | "sys" | "scr" | "cpl" | "ocx" | "drv" | "com" | "bin")
-    )
+fn is_cheat_context(norm: &str) -> bool {
+    let name = norm.rsplit('\\').next().unwrap_or("");
+    any_in(name, &["injector", "cheat", "aimbot", "wallhack", "trainer", "spoofer", "kdmapper"])
+        || path_words(norm).iter().any(|w| matches!(*w, "cheat" | "cheats" | "hacks" | "hack" | "aimbot" | "spoofer"))
 }
 
+fn is_game_context(norm: &str) -> bool {
+    path_words(norm).iter().any(|w| matches!(*w, "minecraft" | "game" | "games" | "roblox" | "steamapps"))
+}
 
-/// Dedicated cheat-harm check: looks specifically for harmful payloads hidden inside
-/// cheat loaders and trainers (Discord token theft, browser password/cookie theft,
-/// Discord webhook / Telegram bot / paste exfiltration, RAT/stealer traits, crypto miners,
-/// clipboard wallet clippers, ransomware shadow-copy wipers, and unnecessary persistence).
-fn evaluate_cheat_harm(
-    joined_lower: &str,
-    imported_funcs: &HashSet<String>,
-    yara_harm_categories: &[(String, String)],
-) -> Vec<CheatHarmReason> {
-    let mut reasons: Vec<CheatHarmReason> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    let has_api = |api: &str| -> bool {
-        let low = api.to_ascii_lowercase();
-        imported_funcs.contains(&low) || joined_lower.contains(&low)
-    };
-    let mut push_reason = |cat: &str, summary: &str, evidence: String, sev: &str| {
-        if seen.insert(cat.to_string()) {
-            reasons.push(CheatHarmReason {
-                category: cat.to_string(),
-                summary: summary.to_string(),
-                evidence,
-                severity: sev.to_string(),
-            });
-        }
-    };
+fn is_crack_context(norm: &str) -> bool {
+    path_words(norm).iter().any(|w| matches!(*w, "crack" | "cracked" | "cracks" | "keygen" | "keygenerator" | "kmsauto" | "kmspico" | "activator"))
+}
 
-    // 1. Discord token theft
-    let discord_paths = [
-        "discord\\local storage\\leveldb",
-        "discord/local storage/leveldb",
-        "discordcanary\\local storage\\leveldb",
-        "discordptb\\local storage\\leveldb",
-        "lightcord\\local storage\\leveldb",
+fn is_risky_tool_name(norm: &str) -> bool {
+    let name = norm.rsplit('\\').next().unwrap_or("");
+    any_in(name, &["cloner", "grabber", "token login", "tokenlogin", "token_login", "nuker", "nitro gen", "nitro-gen", "nitro_gen", "stealer", "crypter", "selfbot", "self bot", "self_bot", "rat builder"])
+}
+
+fn is_odd_section(name: &str) -> bool {
+    const STD: &[&str] = &[
+        ".text", ".rdata", ".data", ".pdata", ".rsrc", ".reloc", ".idata", ".edata", ".bss", ".tls", ".crt",
+        ".xdata", ".didat", ".gfids", ".00cfg", ".sdata", ".srdata", ".debug", ".ndata", ".itext", ".textbss",
+        "code", "data", "bss", "text", ".init", ".orpc", ".rodata", ".buildid", ".detourc", ".detourd",
     ];
-    let has_discord_path = discord_paths.iter().any(|p| joined_lower.contains(p));
-    let has_discord_token_marker = joined_lower.contains("dqw4w9wgxcq:")
-        || joined_lower.contains("discord.com/api/v9/users/@me")
-        || joined_lower.contains("discordapp.com/api/v9/users/@me");
-    if has_discord_path || (has_discord_token_marker && joined_lower.contains("leveldb")) {
-        let mut ev = Vec::new();
-        if has_discord_path {
-            ev.push("Discord Local Storage leveldb path");
-        }
-        if has_discord_token_marker {
-            ev.push("Discord token prefix/API marker");
-        }
-        push_reason(
-            "discord_token_theft",
-            "steals Discord token",
-            ev.join(" + "),
-            "harmful",
-        );
-    }
+    let l = name.to_ascii_lowercase();
+    !STD.contains(&l.as_str()) && !l.starts_with(".debug") && !l.starts_with('/')
+}
 
-    // 2. Browser password / cookie / credential DB access
-    let browser_dirs = [
-        "chrome\\user data",
-        "edge\\user data",
-        "bravesoftware\\brave-browser",
-        "opera software\\opera stable",
-        "firefox\\profiles",
-        "yandexbrowser\\user data",
-    ];
-    let browser_dbs = [
-        "login data",
-        "web data",
-        "local state",
-        "cookies.sqlite",
-        "logins.json",
-        "key4.db",
-    ];
-    let matched_dir = browser_dirs.iter().find(|d| joined_lower.contains(*d));
-    let matched_db = browser_dbs.iter().find(|d| joined_lower.contains(*d));
-    let has_dpapi = has_api("CryptUnprotectData");
-    if (matched_dir.is_some() && matched_db.is_some())
-        || (matched_db.is_some() && has_dpapi)
-        || (matched_dir.is_some() && has_dpapi)
-    {
-        let mut ev = Vec::new();
-        if let Some(d) = matched_dir {
-            ev.push(format!("browser profile '{}'", d));
-        }
-        if let Some(db) = matched_db {
-            ev.push(format!("DB '{}'", db));
-        }
-        if has_dpapi {
-            ev.push("CryptUnprotectData (DPAPI)".to_string());
-        }
-        push_reason(
-            "browser_credential_theft",
-            "steals browser passwords/cookies",
-            ev.join(" + "),
-            "harmful",
-        );
-    }
+/// True when the PE carries a version-info resource.
+fn has_version_info(data: &[u8]) -> bool {
+    let needle: Vec<u8> = "VS_VERSION_INFO".bytes().flat_map(|b| [b, 0]).collect();
+    memchr::memmem::find(data, &needle).is_some()
+}
 
-    // 3. Exfiltration via Discord webhooks / Telegram bots / paste sites
-    if joined_lower.contains("discord.com/api/webhooks/")
-        || joined_lower.contains("discordapp.com/api/webhooks/")
-    {
-        push_reason(
-            "webhook_exfil",
-            "exfiltrates via Discord webhook",
-            "Embedded Discord webhook URL (discord.com/api/webhooks/)".to_string(),
-            "harmful",
-        );
+/// Escalate a protected, anonymous executable sitting in a download or temp folder.
+pub fn apply_context(hit: &mut AnalysisHit, path: &Path, data: &[u8], sig: &AuthenticodeInfo) {
+    if hit.verdict != ThreatVerdict::Informational || sig.status != SignatureStatus::Unsigned {
+        return;
     }
-    if joined_lower.contains("api.telegram.org/bot") {
-        push_reason(
-            "telegram_exfil",
-            "exfiltrates via Telegram bot",
-            "Embedded Telegram Bot API endpoint (api.telegram.org/bot)".to_string(),
-            "harmful",
-        );
+    let fam = hit.classification.family.clone().unwrap_or_default();
+    if !any_in(&fam, &["VMProtect", "Themida", "Enigma", "Obsidium"]) {
+        return;
     }
-    let paste_sites = [
-        "pastebin.com/api",
-        "gofile.io/uploadfile",
-        "transfer.sh/",
-        "hastebin.com/documents",
-    ];
-    if let Some(site) = paste_sites.iter().find(|s| joined_lower.contains(*s)) {
-        let sev = if has_discord_path || matched_db.is_some() { "harmful" } else { "suspicious" };
-        push_reason(
-            "paste_exfil",
-            "uploads data to paste/file-drop site",
-            format!("Embedded upload endpoint '{}'", site),
-            sev,
-        );
+    let n = norm_path(path);
+    if any_in(&n, &["\\downloads\\", "\\temp\\"]) && !has_version_info(data) {
+        hit.verdict = ThreatVerdict::Suspicious;
+        hit.verdict_label = format!("Suspicious ({})", fam);
+        hit.description = format!("Heavily protected executable ({}) with no signature and no publisher or version information, found in a download or temp folder. Review before running.", fam);
+        hit.classification.matched_indicators.push("Unsigned, no version information, located in Downloads or Temp".into());
     }
-
-    // 4. RAT / stealer / remote-access traits
-    let rat_markers = [
-        "asyncrat",
-        "quasarrat",
-        "remcosrat",
-        "njrat",
-        "dcrat",
-        "lummac2",
-        "redlinestealer",
-        "raccoonstealer",
-        "vidarstealer",
-        "stealc",
-        "xworm",
-    ];
-    if let Some(fam) = rat_markers.iter().find(|m| joined_lower.contains(*m)) {
-        push_reason(
-            "rat_remote_access",
-            "contains RAT/stealer payload",
-            format!("Matched known stealer/RAT marker '{}'", fam),
-            "harmful",
-        );
-    } else if has_api("SetWindowsHookEx")
-        && has_api("GetAsyncKeyState")
-        && (joined_lower.contains("http://")
-            || joined_lower.contains("https://")
-            || has_api("InternetOpenUrl"))
-    {
-        push_reason(
-            "rat_remote_access",
-            "keylogger with network exfiltration",
-            "SetWindowsHookEx + GetAsyncKeyState combined with outbound network APIs".to_string(),
-            "harmful",
-        );
-    }
-
-    // 5. Crypto miners
-    let has_stratum =
-        joined_lower.contains("stratum+tcp://") || joined_lower.contains("stratum+ssl://");
-    let miner_markers = [
-        "xmrig",
-        "randomx",
-        "cryptonight",
-        "pool.supportxmr.com",
-        "minexmr",
-        "ethash",
-    ];
-    if has_stratum || miner_markers.iter().any(|m| joined_lower.contains(*m)) {
-        push_reason(
-            "crypto_miner",
-            "embeds a crypto miner",
-            if has_stratum {
-                "Stratum mining pool protocol (stratum+tcp/ssl://)".to_string()
-            } else {
-                "Matched crypto-miner algorithm/pool strings (XMRig/RandomX)".to_string()
-            },
-            "harmful",
-        );
-    }
-
-    // 6. Clipboard crypto wallet swapping (clipper)
-    let has_clip_rw = has_api("GetClipboardData") && has_api("SetClipboardData");
-    let wallet_markers = ["bc1q", "0x", "wallet.dat", "monero", "bitcoin", "ethereum", "trc20"];
-    if has_clip_rw && wallet_markers.iter().any(|w| joined_lower.contains(*w)) {
-        push_reason(
-            "crypto_clipper",
-            "swaps crypto wallet addresses in clipboard",
-            "GetClipboardData + SetClipboardData combined with cryptocurrency wallet markers"
-                .to_string(),
-            "harmful",
-        );
-    }
-
-    // 7. Ransomware patterns
-    let ransom_cmds = [
-        "vssadmin delete shadows",
-        "wbadmin delete catalog",
-        "bcdedit /set {default} recoveryenabled no",
-        "wmic shadowcopy delete",
-        "your files have been encrypted",
-        "readme_decrypt",
-    ];
-    let ransom_hits: Vec<&str> = ransom_cmds
-        .iter()
-        .copied()
-        .filter(|c| joined_lower.contains(c))
-        .collect();
-    if !ransom_hits.is_empty() {
-        push_reason(
-            "ransomware_pattern",
-            "ransomware / shadow-copy wiper pattern",
-            format!("Matched: {}", ransom_hits.join(", ")),
-            "harmful",
-        );
-    }
-
-    // 8. Persistence a cheat has no reason to need
-    let persist_markers = [
-        "currentversion\\run",
-        "currentversion\run",
-        "schtasks /create",
-        "sc create ",
-        "__eventfilter",
-        "start menu\\programs\\startup",
-    ];
-    if let Some(pm) = persist_markers.iter().find(|p| joined_lower.contains(*p)) {
-        push_reason(
-            "unnecessary_persistence",
-            "adds startup persistence",
-            format!("Persistence pattern '{}' (a cheat loader should not need auto-start)", pm),
-            "suspicious",
-        );
-    }
-
-    // 9. Incorporate YARA harm_category matches
-    for (cat, rule_name) in yara_harm_categories {
-        let (summary, sev) = match cat.as_str() {
-            "discord_token_theft" => ("steals Discord token", "harmful"),
-            "webhook_exfil" => ("exfiltrates via Discord webhook", "harmful"),
-            "telegram_exfil" => ("exfiltrates via Telegram bot", "harmful"),
-            "browser_credential_theft" => ("steals browser passwords/cookies", "harmful"),
-            "crypto_clipper" => ("swaps crypto wallet addresses in clipboard", "harmful"),
-            "crypto_miner" => ("embeds a crypto miner", "harmful"),
-            "ransomware_pattern" => ("ransomware / shadow-copy wiper pattern", "harmful"),
-            "rat_stealer_family" => ("contains RAT/stealer payload", "harmful"),
-            _ => ("matched harmful YARA rule", "harmful"),
-        };
-        push_reason(
-            cat,
-            summary,
-            format!("Matched Vigil YARA rule '{}'", rule_name),
-            sev,
-        );
-    }
-
-    reasons
 }
 
 pub fn analyze_bytes(path: &Path, data: &[u8]) -> Option<AnalysisHit> {
     analyze_bytes_with_yara(path, data, None)
 }
 
-pub fn analyze_bytes_with_yara(
-    path: &Path,
-    data: &[u8],
-    yara: Option<&YaraEngine>,
-) -> Option<AnalysisHit> {
+pub fn analyze_bytes_with_yara(path: &Path, data: &[u8], yara: Option<&YaraEngine>) -> Option<AnalysisHit> {
+    analyze_in_context(path, path, data, yara)
+}
+
+/// Analyze bytes whose own name is 'path' but which live at 'location' (e.g. inside an archive).
+pub fn analyze_in_context(path: &Path, location: &Path, data: &[u8], yara: Option<&YaraEngine>) -> Option<AnalysisHit> {
     if data.is_empty() {
         return None;
     }
-
+    let norm = norm_path(path);
+    let loc = if location == path { norm.clone() } else { format!("{}{}", norm_path(location), norm) };
     let pe_info = parse_pe(data);
-    let inspect_slice = if data.len() > 2 * 1024 * 1024 {
-        &data[..2 * 1024 * 1024]
-    } else {
-        data
-    };
+    let is_pe = pe_info.is_some();
+    let class = classify_file(&loc, data, is_pe);
 
-    let mut extracted_strings = extract_ascii_strings(inspect_slice, 4, 4000);
-    if pe_info.is_some() {
-        let wide = extract_utf16le_strings(inspect_slice, 4, 1500);
-        extracted_strings.extend(wide);
-    }
-
-    let lower_strings: Vec<String> = extracted_strings
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-    let joined_lower = lower_strings.join("\n");
-
-    let mut imported_funcs: HashSet<String> = HashSet::new();
-    if let Some(ref pe) = pe_info {
-        for imp in &pe.imports {
-            for f in &imp.functions {
-                imported_funcs.insert(f.to_ascii_lowercase());
-            }
+    let strings = || {
+        let s = &data[..data.len().min(2 * 1024 * 1024)];
+        let mut v = extract_ascii_strings(s, 4, 4000);
+        if is_pe {
+            v.extend(extract_utf16le_strings(s, 4, 1500));
         }
-    }
-
-    // Helper: check if API appears in PE import table or embedded strings
-    let has_api = |api: &str| -> bool {
-        let low = api.to_ascii_lowercase();
-        imported_funcs.contains(&low) || joined_lower.contains(&low)
+        v
     };
 
     // =========================================================================
     // 1. EICAR Standard Antivirus Test Signature (100% deterministic test hit)
     // =========================================================================
-    if contains_bytes(data, EICAR_SIGNATURE) {
+    // Per the EICAR specification the test file starts with the signature and is at most 128 bytes.
+    if data.len() <= 128 && data.starts_with(eicar_signature()) {
         return Some(AnalysisHit {
             description: "Matched the EICAR Standard Anti-Virus Test File signature (safe industry-standard malware test payload).".to_string(),
             classification: ClassificationDetail {
@@ -406,7 +310,7 @@ pub fn analyze_bytes_with_yara(
                 detail: "Matches standard antivirus malware test signature".to_string(),
             }],
             pe_info,
-            extracted_strings,
+            extracted_strings: strings(),
             verdict: ThreatVerdict::Harmful,
             verdict_label: "Harmful (EICAR antivirus test file)".to_string(),
             harm_reasons: vec![CheatHarmReason {
@@ -435,7 +339,26 @@ pub fn analyze_bytes_with_yara(
 
     let mut behavior_tags: Vec<BehaviorTag> = Vec::new();
 
-    // --- A. Packer / Obfuscator Detection (PE sections, strings, entropy, IAT) ---
+    let mut strong = false; // evidence specific enough to survive a valid signature
+    let mut weak_only = true; // every malicious contribution so far is circumstantial
+    let heuristics = class != FileClass::Other;
+    let facts = if heuristics {
+        let body = &data[..data.len().min(6 * 1024 * 1024)];
+        let mut facts = Facts::collect(body);
+        if class == FileClass::Script && memchr::memmem::find(body, b"\\\\").is_some() {
+            // Source code escapes backslashes in path literals.
+            let unescaped = String::from_utf8_lossy(body).replace("\\\\", "\\");
+            let more = Facts::collect(unescaped.as_bytes());
+            facts.seen.iter_mut().zip(more.seen).for_each(|(a, b)| *a |= b);
+        }
+        facts
+    } else {
+        Facts { seen: vec![false; indicators().words.len()], concrete_webhook: false, concrete_telegram: false }
+    };
+    let f = &facts;
+    let cheat_ctx = is_cheat_context(&loc);
+
+    // --- A. Packer / Obfuscator Detection ---
     if let Some(ref pe) = pe_info {
         let known_packers: &[(&str, &str, u16)] = &[
             (".themida", "Themida / WinLicense", 65),
@@ -449,495 +372,397 @@ pub fn analyze_bytes_with_yara(
             (".enigma1", "Enigma Protector", 60),
             (".enigma2", "Enigma Protector", 60),
             (".aspack", "ASPack", 55),
-            (".adata", "ASPack", 45),
             (".mpress1", "MPRESS", 55),
             (".mpress2", "MPRESS", 55),
             (".obsidiu", "Obsidium", 55),
         ];
-
+        let mut packed_code = false;
         for sec in &pe.sections {
             let sec_low = sec.name.to_ascii_lowercase();
             for &(pat, fam, pts) in known_packers {
-                if sec_low == pat || sec_low.starts_with(pat) {
+                if sec_low.starts_with(pat) {
                     pack_score += pts;
-                    if pack_family.is_none() {
-                        pack_family = Some(fam.to_string());
-                    }
-                    pack_indicators.push(format!(
-                        "Known packer section '{}' ({}, entropy {:.2})",
-                        sec.name, fam, sec.entropy
-                    ));
+                    pack_family.get_or_insert_with(|| fam.to_string());
+                    pack_indicators.push(format!("Known packer section '{}' ({}, entropy {:.2})", sec.name, fam, sec.entropy));
                 }
             }
-            if sec.entropy >= 7.2 && sec.raw_size >= 512 {
-                let pts = if sec.is_executable() { 35 } else { 25 };
-                pack_score += pts;
-                pack_indicators.push(format!(
-                    "High Shannon entropy ({:.2}/8.0) in section '{}'",
-                    sec.entropy, sec.name
-                ));
-            }
-            if sec.is_executable() && sec.is_writable() && sec.raw_size >= 256 {
-                pack_score += 15;
-                pack_indicators.push(format!(
-                    "RWX (readable/writable/executable) section '{}' typical of self-modifying stubs",
-                    sec.name
-                ));
+            // Compressed resources and data are normal; only packed code counts.
+            if sec.is_executable() && sec.entropy >= 7.2 && sec.raw_size >= 4096 {
+                packed_code = true;
+                pack_indicators.push(format!("High Shannon entropy ({:.2}/8.0) in code section '{}'", sec.entropy, sec.name));
             }
         }
-
-        // String-level packer markers
-        let string_packers: &[(&str, &str, u16)] = &[
-            ("themida", "Themida / WinLicense", 30),
-            ("oreans technologies", "Themida / WinLicense", 30),
-            ("winlicense", "Themida / WinLicense", 30),
-            ("vmprotect", "VMProtect", 30),
-            ("upx!", "UPX Packer", 25),
-            ("enigma protector", "Enigma Protector", 25),
-        ];
-        for &(marker, fam, pts) in string_packers {
-            if joined_lower.contains(marker) {
-                pack_score += pts;
-                if pack_family.is_none() {
-                    pack_family = Some(fam.to_string());
+        if pack_family.is_none() {
+            // VMProtect 3.x: original sections are emptied on disk and followed by
+            // randomly named sections, one of which holds the encrypted payload.
+            let emptied: Vec<&str> = pe.sections.iter()
+                .filter(|s| s.raw_size == 0 && s.virtual_size > 0 && matches!(s.name.as_str(), ".text" | ".rdata" | ".data" | ".pdata"))
+                .map(|s| s.name.as_str()).collect();
+            let odd: Vec<&crate::pe::PeSection> = pe.sections.iter().filter(|s| is_odd_section(&s.name)).collect();
+            let payload = odd.iter().filter(|s| s.raw_size >= 4096 && s.entropy >= 7.5 && s.is_executable())
+                .max_by_key(|s| s.raw_size);
+            if let (true, Some(big)) = (emptied.contains(&".text") && emptied.len() >= 2, payload) {
+                pack_score += 80;
+                pack_family = Some("VMProtect / Packed".to_string());
+                pack_indicators = vec![
+                    format!("Original sections are empty on disk ({})", emptied.join(", ")),
+                    format!("Non-standard section names: {}", odd.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")),
+                    format!("Encrypted payload in section '{}' ({:.1} MB, entropy {:.2}/8.0)", big.name, big.raw_size as f64 / 1048576.0, big.entropy),
+                ];
+                if pe.total_imported_functions <= 64 {
+                    pack_indicators.push(format!("Unusually small import table ({} functions)", pe.total_imported_functions));
                 }
-                pack_indicators.push(format!("Embedded packer marker '{}' ({})", marker, fam));
             }
         }
-
-        // Minimal IAT + dynamic resolution heuristic
-        if pe.total_imported_functions > 0
-            && pe.total_imported_functions <= 5
-            && (has_api("LoadLibraryA") || has_api("LoadLibraryW"))
-            && has_api("GetProcAddress")
-            && pe.max_section_entropy >= 6.8
-        {
-            pack_score += 25;
-            pack_indicators.push(format!(
-                "Minimal Import Table ({} functions with LoadLibrary + GetProcAddress) indicating runtime API unpacking",
-                pe.total_imported_functions
-            ));
+        if pack_family.is_none() {
+            let whole = if packed_code && !pe.is_dll && matches!(ext_of(&norm), "exe" | "scr" | "com" | "") { shannon_entropy(&data[..data.len().min(2 * 1024 * 1024)]) } else { 0.0 };
+            if whole >= 7.2 {
+                pack_score += 55;
+                pack_family = Some("High-Entropy Packed PE".to_string());
+                pack_indicators.push(format!("Whole-binary Shannon entropy {:.2}/8.0 indicates encrypted or packed code", whole));
+            } else {
+                pack_indicators.clear();
+            }
         }
-
         if pack_score >= 50 {
             behavior_tags.push(BehaviorTag {
                 tag: "packing_obfuscation",
                 risk_points: 45,
-                detail: format!(
-                    "Binary uses packing/virtualization ({}) that conceals static code inspection",
-                    pack_family.as_deref().unwrap_or("High-Entropy Packer")
-                ),
+                detail: format!("Binary uses packing/virtualization ({}) that conceals static code inspection", pack_family.as_deref().unwrap_or("High-Entropy Packer")),
             });
         }
     }
 
     // --- B. Cheat Loader / Game-Memory Injector Heuristics ---
-    let has_open_proc = has_api("OpenProcess") || has_api("NtOpenProcess");
-    let has_alloc = has_api("VirtualAllocEx") || has_api("NtAllocateVirtualMemory");
-    let has_write_mem = has_api("WriteProcessMemory") || has_api("NtWriteVirtualMemory");
-    let has_read_mem = has_api("ReadProcessMemory") || has_api("NtReadVirtualMemory");
-    let has_remote_thread = has_api("CreateRemoteThread")
-        || has_api("NtCreateThreadEx")
-        || has_api("RtlCreateUserThread");
+    let has_open_proc = f.any(&[11] /* openprocess */);
+    let has_write_mem = f.any(&[12, 13] /* writeprocessmemory|ntwritevirtualmemory */);
+    let has_read_mem = f.any(&[14, 15] /* readprocessmemory|ntreadvirtualmemory */);
+    let injection_chain = is_pe && has_open_proc && has_write_mem
+        && f.any(&[16, 17] /* virtualallocex|ntallocatevirtualmemory */)
+        && f.any(&[18, 19, 20] /* createremotethread|ntcreatethreadex|rtlcreateuserthread */);
+    let partial_mem_access = is_pe && has_open_proc && (has_write_mem || has_read_mem);
+    let matched_games = f.hits(&[21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32] /* ~cs2.exe|~csgo.exe|valorant-win64-shipping.exe|escapefromtarkov.exe|~aces.exe|fortniteclient-win64-shipping.exe|~r5apex.exe|rainbowsix.exe|easyanticheat|battleye|~vgk.sys|bedaisy.sys */);
+    let loader_terms = f.hits(&[33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48] /* manualmap|manual_map|manual mapper|kdmapper|iqvw64e.sys|dll injector|inject_dll|cheat loader|aimbot|wallhack|esp_overlay|triggerbot|hw_spoofer|hwid spoofer|anticheat bypass|anti-cheat bypass */);
+    let cheat_hint = !matched_games.is_empty() || !loader_terms.is_empty();
+    let mut bare_injector = false;
 
-    let injection_chain = has_open_proc && has_alloc && has_write_mem && has_remote_thread;
-    let partial_mem_access = has_open_proc && (has_write_mem || has_read_mem);
-
-    let game_targets = [
-        "cs2.exe",
-        "csgo.exe",
-        "valorant-win64-shipping.exe",
-        "escapefromtarkov.exe",
-        "aces.exe",
-        "fortniteclient-win64-shipping.exe",
-        "r5apex.exe",
-        "rainbowsix.exe",
-        "easyanticheat",
-        "battleye",
-        "vgk.sys",
-        "bedaisy.sys",
-        "ricochet",
-    ];
-    let matched_games: Vec<&str> = game_targets
-        .iter()
-        .copied()
-        .filter(|g| joined_lower.contains(g))
-        .collect();
-
-    let loader_terms = [
-        "manualmap",
-        "manual_map",
-        "manual mapper",
-        "kdmapper",
-        "iqvw64e.sys",
-        "dll injector",
-        "inject_dll",
-        "cheat loader",
-        "aimbot",
-        "wallhack",
-        "esp_overlay",
-        "triggerbot",
-        "hw_spoofer",
-        "hwid spoofer",
-        "anticheat bypass",
-        "anti-cheat bypass",
-        "vulnerable driver",
-    ];
-    let matched_loader_terms: Vec<&str> = loader_terms
-        .iter()
-        .copied()
-        .filter(|t| joined_lower.contains(t))
-        .collect();
-
-    if !matched_loader_terms.is_empty() {
-        let pts = (matched_loader_terms.len() as u16 * 28).min(70);
-        cheat_score += pts;
-        cheat_family = Some("Game Cheat Loader / Injector".to_string());
-        cheat_indicators.push(format!(
-            "Cheat loader / bypass indicators: {}",
-            matched_loader_terms.join(", ")
-        ));
-    }
-
-    if !matched_games.is_empty() && (partial_mem_access || !matched_loader_terms.is_empty()) {
-        cheat_score += 35;
-        cheat_indicators.push(format!(
-            "Targets game / anti-cheat processes: {}",
-            matched_games.join(", ")
-        ));
-    }
-
-    if injection_chain {
-        behavior_tags.push(BehaviorTag {
-            tag: "process_injection",
-            risk_points: 75,
-            detail: "Full remote process injection API chain (OpenProcess -> VirtualAllocEx -> WriteProcessMemory -> CreateRemoteThread)".to_string(),
-        });
-        if !matched_games.is_empty() || !matched_loader_terms.is_empty() {
-            cheat_score += 40;
-            cheat_indicators.push(
-                "Remote DLL/shellcode injection chain paired with game/cheat loader artifacts"
-                    .to_string(),
-            );
-        } else {
-            mal_score += 48;
-            mal_indicators.push(
-                "Remote process injection API chain (OpenProcess + VirtualAllocEx + WriteProcessMemory + CreateRemoteThread)"
-                    .to_string(),
-            );
-            if mal_family.is_none() {
+    if is_pe || (heuristics && matches!(ext_of(&norm), "ahk" | "au3")) {
+        if !loader_terms.is_empty() {
+            cheat_score += (loader_terms.len() as u16 * 28).min(70);
+            cheat_family = Some("Game Cheat Loader / Injector".to_string());
+            cheat_indicators.push(format!("Cheat loader / bypass indicators: {}", loader_terms.join(", ")));
+        }
+        if !matched_games.is_empty() && (partial_mem_access || !loader_terms.is_empty()) {
+            cheat_score += 35;
+            cheat_indicators.push(format!("Targets game / anti-cheat processes: {}", matched_games.join(", ")));
+        }
+        if injection_chain {
+            behavior_tags.push(BehaviorTag {
+                tag: "process_injection",
+                risk_points: 75,
+                detail: "Full remote process injection API chain (OpenProcess -> VirtualAllocEx -> WriteProcessMemory -> CreateRemoteThread)".to_string(),
+            });
+            if cheat_hint || cheat_ctx || is_game_context(&loc) {
+                cheat_score += if cheat_hint { 40 } else { 60 };
+                cheat_family.get_or_insert_with(|| "Game Cheat Loader / Injector".to_string());
+                cheat_indicators.push("Remote DLL injection chain in a game or cheat context".to_string());
+            } else {
+                // Debuggers, overlays and compatibility tools use the same APIs.
+                bare_injector = true;
+                mal_score += 25;
+                mal_indicators.push("Remote process injection API chain (OpenProcess + VirtualAllocEx + WriteProcessMemory + CreateRemoteThread)".to_string());
                 mal_family = Some("Process Injector / Trojan".to_string());
             }
+        } else if partial_mem_access && cheat_hint {
+            cheat_score += 25;
+            cheat_indicators.push("Cross-process memory manipulation APIs (OpenProcess + Read/WriteProcessMemory)".to_string());
+            behavior_tags.push(BehaviorTag { tag: "process_memory_tampering", risk_points: 55, detail: "Reads or writes another process's virtual memory".to_string() });
         }
-    } else if partial_mem_access && (!matched_games.is_empty() || !matched_loader_terms.is_empty()) {
-        cheat_score += 25;
-        cheat_indicators.push(
-            "Cross-process memory manipulation APIs (OpenProcess + Read/WriteProcessMemory)"
-                .to_string(),
-        );
-        behavior_tags.push(BehaviorTag {
-            tag: "process_memory_tampering",
-            risk_points: 55,
-            detail: "Reads or writes another process's virtual memory".to_string(),
-        });
+        if cheat_ctx && pack_score >= 50 && cheat_score < 50 && pack_family.as_deref() != Some("High-Entropy Packed PE") {
+            cheat_score = 60;
+            cheat_family = Some(format!("Protected Cheat ({})", pack_family.as_deref().unwrap_or("packed")));
+            cheat_indicators.push("Packed executable stored or named as a game cheat".to_string());
+            cheat_indicators.extend(pack_indicators.iter().cloned());
+        }
     }
 
-    // --- C. Malicious Signatures & Behavioral Heuristics ---
-    // 1. Credential / Token Stealer patterns
-    let stealer_markers = [
-        r"\google\chrome\user data\default\login data",
-        r"\microsoft\edge\user data\default\login data",
-        r"discord\local storage\leveldb",
-        "cryptunprotectdata",
-        "lsass.exe",
-        "minidumpwritedump",
-        r"sam\domains\account",
-    ];
-    let matched_stealer: Vec<&str> = stealer_markers
-        .iter()
-        .copied()
-        .filter(|m| joined_lower.contains(m))
-        .collect();
-    if matched_stealer.len() >= 2
-        || (matched_stealer.len() == 1
-            && (has_api("CryptUnprotectData") || has_api("MiniDumpWriteDump")))
-    {
-        mal_score += 60;
-        mal_family = Some("Credential / Token Stealer".to_string());
-        mal_indicators.push(format!(
-            "Credential theft targets/APIs: {}",
-            matched_stealer.join(", ")
-        ));
-        behavior_tags.push(BehaviorTag {
-            tag: "credential_theft",
-            risk_points: 85,
-            detail: "Accesses browser credential stores, Discord tokens, or LSASS memory".to_string(),
-        });
+    // --- C. Malicious combinations ---
+    let mut harm = Harm::default();
+
+    // ---- shared evidence ----
+    let exfil_hook = f.any(&[49, 50, 51, 52, 53, 54] /* discord.com/api/webhooks/|discordapp.com/api/webhooks/|canary.discord.com/api/webhooks|ptb.discord.com/api/webhooks|discord.com/api/v9/webhooks/|discord.com/api/v10/webhooks/ */);
+    let exfil_tg = f.any(&[55] /* api.telegram.org/bot */);
+    let paste = f.first(&[56, 57, 58, 59, 60, 61, 62] /* pastebin.com/api/api_post|api.gofile.io/uploadfile|store1.gofile.io/uploadfile|gofile.io/uploadfile|transfer.sh/|hastebin.com/documents|api.anonfiles.com/upload */);
+    let exfil = exfil_hook || exfil_tg;
+
+    let discord_path = f.any(&[63, 64, 65, 66, 67, 68, 69] /* discord\local storage\leveldb|discord/local storage/leveldb|discordcanary\local storage\leveldb|discordptb\local storage\leveldb|lightcord\local storage\leveldb|discordcanary/local storage/leveldb|discordptb/local storage/leveldb */);
+    let leveldb = discord_path || f.any(&[70, 71] /* local storage\leveldb|local storage/leveldb */);
+    let tok_prefix = f.any(&[72] /* dqw4w9wgxcq: */);
+    let tok_api = f.any(&[73, 74, 75, 76, 77] /* discord.com/api/v9/users/@me|discordapp.com/api/v9/users/@me|discord.com/api/v10/users/@me|discord.com/api/v8/users/@me|discordapp.com/api/v6/users/@me */);
+    let tok_regex = f.any(&[0, 1, 2, 3] /* [\w-]{24}\.[\w-]{6}|[\w-]{24,26}\.[\w-]{6}|mfa\.[\w-]{84}|[\w-]{24}\.[\w-]{6}\.[\w-]{25,110} */);
+
+    let dirs = f.hits(&[78, 79, 80, 81, 82, 83, 84, 85, 86, 87] /* chrome\user data|edge\user data|bravesoftware\brave-browser|opera software\opera stable|opera software\opera gx stable|firefox\profiles|yandexbrowser\user data|vivaldi\user data|chrome/user data|edge/user data */);
+    let cred_db = f.first(&[88, 89, 90] /* login data|logins.json|key4.db */);
+    let weak_db = f.first(&[91, 92, 93, 94] /* local state|web data|cookies.sqlite|\network\cookies */);
+    let dpapi = f.any(&[4, 5, 6] /* cryptunprotectdata|protecteddata]::unprotect|win32_cryptunprotect */);
+    let steal_sql = f.any(&[95, 96, 97, 98, 99] /* select origin_url, username_value, password_value|select action_url, username_value, password_value|password_value from logins|encrypted_value from cookies|select host_key, name, value, creation_utc */);
+    let wallets = f.hits(&[100, 101, 102, 103, 104, 105, 106] /* wallet.dat|exodus.wallet|electrum\wallets|nkbihfbeogaeaoehlefnkodbefgpgknn|bfnaelmomeimhlpmgjnjophhpkkoljpa|ethereum\keystore|atomic\local storage */);
+    let tdata = f.any(&[107] /* telegram desktop\tdata */);
+
+    let sensitive = discord_path || cred_db.is_some() || tok_prefix || steal_sql || !wallets.is_empty() || (leveldb && tok_api);
+
+    // 1. Discord token theft
+    let discord_theft = (discord_path && (tok_prefix || tok_api || tok_regex || exfil || (dpapi && cred_db.is_some())))
+        || (tok_prefix && (leveldb || exfil || tok_api))
+        || (tok_regex && (leveldb || tok_api || exfil));
+    if discord_theft {
+        let mut ev = Vec::new();
+        if leveldb { ev.push("Discord Local Storage leveldb path"); }
+        if tok_prefix || tok_api || tok_regex { ev.push("Discord token marker"); }
+        if exfil { ev.push("exfiltration endpoint"); }
+        if ev.len() < 2 { ev.push("credential decryption"); }
+        harm.push("discord_token_theft", "steals Discord token", ev.join(" + "), "harmful");
     }
 
-    // 2. Ransomware / Shadow Copy Deletion patterns
-    let ransom_markers = [
-        "vssadmin delete shadows",
-        "wmic shadowcopy delete",
-        "bcdedit /set {default} recoveryenabled no",
-        "your files have been encrypted",
-        "wbadmin delete catalog",
-    ];
-    let matched_ransom: Vec<&str> = ransom_markers
-        .iter()
-        .copied()
-        .filter(|m| joined_lower.contains(m))
-        .collect();
-    if !matched_ransom.is_empty() {
-        mal_score += 70;
-        mal_family = Some("Ransomware / Destructive Payload".to_string());
-        mal_indicators.push(format!(
-            "Ransomware / shadow-copy destruction command: {}",
-            matched_ransom.join(", ")
-        ));
-        behavior_tags.push(BehaviorTag {
-            tag: "destructive_ransomware",
-            risk_points: 95,
-            detail: "Attempts to delete Windows Volume Shadow Copies or disable recovery".to_string(),
-        });
+    // 2. Browser credential theft
+    let browser_theft = (steal_sql && (dpapi || exfil || !dirs.is_empty()))
+        || (cred_db.is_some() && !dirs.is_empty() && (dpapi || exfil || dirs.len() >= 2 || discord_path || !wallets.is_empty()))
+        || (cred_db.is_some() && dpapi && (exfil || (weak_db.is_some() && (discord_path || !wallets.is_empty()))));
+    if browser_theft {
+        let mut ev = Vec::new();
+        if let Some(d) = dirs.first() { ev.push(format!("browser profile '{}'", d)); }
+        if let Some(d) = cred_db { ev.push(format!("credential store '{}'", d)); }
+        if steal_sql { ev.push("credential extraction query".to_string()); }
+        if dpapi { ev.push("DPAPI decryption".to_string()); }
+        if exfil { ev.push("exfiltration endpoint".to_string()); }
+        harm.push("browser_credential_theft", "steals browser passwords/cookies", ev.join(" + "), "harmful");
     }
 
-    // 3. Persistence & Defense Evasion patterns
-    let persistence_markers = [
-        r"software\microsoft\windows\currentversion\run",
-        "schtasks /create",
-        "add-mppreference -exclusionpath",
-        "set-mppreference -disablerealtimemonitoring",
-    ];
-    let matched_persist: Vec<&str> = persistence_markers
-        .iter()
-        .copied()
-        .filter(|m| joined_lower.contains(m))
-        .collect();
-    if !matched_persist.is_empty() {
-        let is_evasion = matched_persist.iter().any(|m| m.contains("mppreference"));
-        mal_score += if is_evasion { 55 } else { 30 };
-        mal_indicators.push(format!(
-            "Persistence / security-tampering command: {}",
-            matched_persist.join(", ")
-        ));
-        behavior_tags.push(BehaviorTag {
-            tag: if is_evasion {
-                "defense_evasion"
-            } else {
-                "persistence"
-            },
-            risk_points: if is_evasion { 80 } else { 55 },
-            detail: "Configures autorun persistence or tampers with Windows Defender settings"
-                .to_string(),
-        });
+    // 3. Exfiltration
+    let theft_ctx = sensitive || (leveldb && dpapi) || (tdata && !wallets.is_empty()) || (dirs.len() >= 2 && weak_db.is_some());
+    if exfil_hook {
+        if theft_ctx {
+            harm.push("webhook_exfil", "exfiltrates via Discord webhook", "Discord webhook endpoint paired with credential or token targets".into(), "harmful");
+        } else if f.concrete_webhook {
+            harm.push("webhook_exfil", "sends data to a Discord webhook", "Hard-coded Discord webhook URL with no credential targets".into(), "suspicious");
+        }
+    }
+    if exfil_tg {
+        if theft_ctx {
+            harm.push("telegram_exfil", "exfiltrates via Telegram bot", "Telegram Bot API endpoint paired with credential or token targets".into(), "harmful");
+        } else if f.concrete_telegram {
+            harm.push("telegram_exfil", "sends data to a Telegram bot", "Hard-coded Telegram bot token with no credential targets".into(), "suspicious");
+        }
+    }
+    if let Some(site) = paste {
+        if discord_theft || browser_theft {
+            harm.push("paste_exfil", "uploads data to paste/file-drop site", format!("Upload endpoint '{}' alongside credential theft", site), "harmful");
+        } else if sensitive {
+            harm.push("paste_exfil", "uploads data to paste/file-drop site", format!("Upload endpoint '{}'", site), "suspicious");
+        }
     }
 
-    // 4. Suspicious Script / PowerShell Download Cradle / Reverse Shell
-    let script_like = is_script_extension(path) || !is_executable_or_library(path);
-    if script_like || pe_info.is_some() {
-        let has_ps_hidden = joined_lower.contains("powershell")
-            && (joined_lower.contains("-encodedcommand")
-                || joined_lower.contains(" -enc ")
-                || joined_lower.contains("-windowstyle hidden")
-                || joined_lower.contains("-w hidden"));
-        let has_download_exec = (joined_lower.contains("downloadstring(")
-            || joined_lower.contains("downloadfile(")
-            || joined_lower.contains("urldownloadtofile")
-            || joined_lower.contains("invoke-webrequest"))
-            && (joined_lower.contains("invoke-expression")
-                || joined_lower.contains("iex(")
-                || joined_lower.contains("iex ")
-                || joined_lower.contains("start-process")
-                || has_api("ShellExecuteA")
-                || has_api("ShellExecuteW")
-                || has_api("WinExec"));
-        let has_rev_shell = joined_lower.contains("net.sockets.tcpclient")
-            && (joined_lower.contains("cmd.exe") || joined_lower.contains("getstream()"));
+    // 4. RAT / stealer families and keyloggers
+    let evasion = f.first(&[108, 109, 110, 111] /* add-mppreference -exclusionpath|add-mppreference -exclusionprocess|set-mppreference -disablerealtimemonitoring|set-mppreference -disableioavprotection */);
+    let wipe = f.hits(&[112, 113, 114, 115, 116, 117] /* vssadmin delete shadows|vssadmin.exe delete shadows|wbadmin delete catalog|recoveryenabled no|wmic shadowcopy delete|bootstatuspolicy ignoreallfailures */);
+    let ransom_note = f.first(&[118, 119, 120, 121, 122, 123] /* your files have been encrypted|all your files are encrypted|readme_decrypt|how_to_decrypt|how to decrypt files|files are encrypted with */);
+    let persist = f.first(&[124, 125, 126, 127, 128] /* currentversion\run|schtasks /create|schtasks.exe /create|__eventfilter|start menu\programs\startup */);
 
-        if has_ps_hidden && has_download_exec {
-            mal_score += 78;
-            mal_family = Some("PowerShell Dropper / Cradle".to_string());
-            mal_indicators.push(
-                "Hidden/encoded PowerShell download-and-execute cradle detected".to_string(),
-            );
-            behavior_tags.push(BehaviorTag {
-                tag: "network_dropper",
-                risk_points: 85,
-                detail: "Downloads and executes remote payload via hidden PowerShell".to_string(),
-            });
-        } else if has_download_exec {
-            mal_score += 58;
-            if mal_family.is_none() {
-                mal_family = Some("Trojan Dropper".to_string());
+    let fam = f.first(&[129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141] /* ~asyncrat|~quasarrat|~remcosrat|~njrat|~dcrat|~lummac2|~redlinestealer|~raccoonstealer|~vidarstealer|~stealc|~xworm|~warzonerat|~nanocore */);
+    let keylog_api = f.any(&[142] /* setwindowshookex */) && f.any(&[143, 144, 145] /* getasynckeystate|getkeyboardstate|callnexthookex */);
+    let keylog_word = f.any(&[146, 147, 148, 149, 150] /* ~keylogger|~keylog|keylog.txt|keystrokes.log|~keylogs */);
+    let net_upload = exfil || f.any(&[151, 152, 153, 154, 155, 156] /* smtpclient|ftpwebrequest|uploadvalues|uploadstring|httpsendrequest|internetwritefile */);
+    if let Some(fam) = fam.filter(|_| sensitive || exfil || evasion.is_some() || !wipe.is_empty() || keylog_word) {
+        harm.push("rat_remote_access", "contains RAT/stealer payload", format!("Family marker '{}' with supporting malicious indicators", fam), "harmful");
+    } else if is_pe && keylog_api && keylog_word && net_upload {
+        harm.push("rat_remote_access", "keylogger with network exfiltration", "Keyboard hook APIs, keylogger markers and an upload channel".into(), "harmful");
+    }
+
+    // 5. Miners
+    let stratum = f.any(&[157, 158, 159, 160] /* stratum+tcp://|stratum+ssl://|stratum+tls://|stratum2+tcp:// */);
+    let miners = f.hits(&[161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172] /* ~xmrig|~randomx|~cryptonight|pool.supportxmr.com|~minexmr|nicehash.com|donate.v2.xmrig.com|--donate-level|xmrpool.eu|moneroocean.stream|c3pool.com|herominers.com */);
+    if (stratum && !miners.is_empty()) || (miners.len() >= 3 && f.any(&[168, 167, 164, 170] /* --donate-level|donate.v2.xmrig.com|pool.supportxmr.com|moneroocean.stream */)) {
+        harm.push("crypto_miner", "embeds a crypto miner", format!("{} with miner markers: {}", if stratum { "Stratum pool URL" } else { "Mining pool configuration" }, miners.join(", ")), "harmful");
+    }
+
+    // 6. Clippers
+    let clip_rw = f.any(&[173] /* getclipboarddata */) && f.any(&[174] /* setclipboarddata */);
+    let clip_watch = f.any(&[175, 176, 177] /* addclipboardformatlistener|setclipboardviewer|getclipboardsequencenumber */);
+    let coins = f.hits(&[178, 179, 180, 181, 182, 183] /* ~bitcoin|~ethereum|~monero|~litecoin|~dogecoin|~trc20 */);
+    let clip_word = f.any(&[184, 185, 186, 187] /* ~btcclipper|~coin_clipper|~cryptoclipper|~crypto_clipper */);
+    let coin_regex = f.any(&[7, 8, 9, 10] /* (bc1||[13])[a-za-hj-np-z0-9]|[13][a-km-za-hj-np-z1-9]{25,34}|0x[a-fa-f0-9]{40}|4[0-9ab][1-9a-hj-np-km-z]{93} */);
+    if is_pe && clip_rw && ((coin_regex && (clip_watch || clip_word || coins.len() >= 2)) || (clip_watch && clip_word && !coins.is_empty()) || (clip_watch && coins.len() >= 3)) {
+        harm.push("crypto_clipper", "swaps crypto wallet addresses in clipboard", "Clipboard monitoring and rewriting combined with several wallet indicators".into(), "harmful");
+    }
+
+    // 7. Ransomware
+    let wipe_n = wipe.len();
+    let ransom = wipe_n >= 2 || (wipe_n == 1 && ransom_note.is_some());
+    if ransom {
+        let mut all = wipe.clone();
+        all.extend(ransom_note);
+        harm.push("ransomware_pattern", "ransomware / shadow-copy wiper pattern", format!("Matched: {}", all.join(", ")), "harmful");
+    }
+
+    // 8. Persistence
+    if let Some(pm) = persist {
+        harm.push("unnecessary_persistence", "adds startup persistence", format!("Persistence pattern '{}' (a cheat loader should not need auto-start)", pm), "suspicious");
+    }
+
+    macro_rules! flag {
+        ($pts:expr, $is_strong:expr, $fam:expr, $ind:expr, $tag:expr, $risk:expr, $detail:expr) => {{
+            mal_score += $pts;
+            if $is_strong {
+                weak_only = false;
             }
-            mal_indicators
-                .push("Remote payload download-and-execute pattern detected".to_string());
-            behavior_tags.push(BehaviorTag {
-                tag: "network_dropper",
-                risk_points: 75,
-                detail: "Fetches remote payload from network and invokes local execution"
-                    .to_string(),
-            });
-        }
-
-        if has_rev_shell {
-            mal_score += 75;
-            mal_family = Some("Reverse Shell Trojan".to_string());
-            mal_indicators.push("TCP reverse shell socket + shell execution pattern".to_string());
-            behavior_tags.push(BehaviorTag {
-                tag: "network_c2",
-                risk_points: 90,
-                detail: "Opens outbound raw TCP socket wired to command shell".to_string(),
-            });
-        }
-    }
-
-    // 5. Keylogger API combo
-    if (has_api("SetWindowsHookExA") || has_api("SetWindowsHookExW"))
-        && has_api("GetAsyncKeyState")
-        && (has_api("GetForegroundWindow") || has_api("GetWindowTextA") || has_api("GetWindowTextW"))
-    {
-        mal_score += 55;
-        if mal_family.is_none() {
-            mal_family = Some("Keylogger / Spyware".to_string());
-        }
-        mal_indicators.push(
-            "Keylogging API triad (SetWindowsHookEx + GetAsyncKeyState + GetForegroundWindow)"
-                .to_string(),
-        );
-        behavior_tags.push(BehaviorTag {
-            tag: "keylogging",
-            risk_points: 75,
-            detail: "Hooks keyboard input and captures active window titles".to_string(),
-        });
-    }
-
-    // 6. Anti-debug / evasion APIs add behavior context
-    if has_api("IsDebuggerPresent")
-        || has_api("CheckRemoteDebuggerPresent")
-        || has_api("NtQueryInformationProcess")
-    {
-        behavior_tags.push(BehaviorTag {
-            tag: "anti_debug",
-            risk_points: 35,
-            detail: "Contains anti-debugging / analysis evasion API calls".to_string(),
-        });
-    }
-
-    // Overall file entropy check for raw high-entropy executable payloads without known sections
-    if let Some(ref pe) = pe_info {
-        let whole_entropy = shannon_entropy(inspect_slice);
-        if whole_entropy >= 7.45 && pack_score < 50 {
-            pack_score += 55;
-            pack_indicators.push(format!(
-                "Whole-binary Shannon entropy {:.2}/8.0 indicates encrypted or packed PE payload",
-                whole_entropy
-            ));
-            if pack_family.is_none() {
-                pack_family = Some("High-Entropy Packed PE".to_string());
+            if $is_strong || mal_family.is_none() || $pts >= 50 {
+                mal_family = Some($fam.to_string());
             }
-            behavior_tags.push(BehaviorTag {
-                tag: "packing_obfuscation",
-                risk_points: 45,
-                detail: "High overall binary entropy consistent with packing or encryption"
-                    .to_string(),
-            });
+            if $pts >= 50 { mal_indicators.insert(0, String::from($ind)); } else { mal_indicators.push(String::from($ind)); }
+            behavior_tags.push(BehaviorTag { tag: $tag, risk_points: $risk, detail: $detail.to_string() });
+        }};
+    }
+
+    if (f.any(&[188, 189] /* sekurlsa::|lsadump:: */) && f.any(&[190, 191, 192] /* mimikatz|gentilkiwi|privilege::debug */))
+        || (f.any(&[193] /* comsvcs.dll */) && f.any(&[194] /* minidump */) && f.any(&[195] /* lsass */))
+    {
+        flag!(70, true, "Credential / Token Stealer", "LSASS credential dumping pattern", "credential_theft", 85, "Dumps credentials from LSASS memory");
+    }
+    if ransom {
+        flag!(70, true, "Ransomware / Destructive Payload", format!("Ransomware / shadow-copy destruction: {}", wipe.join(", ")), "destructive_ransomware", 95, "Attempts to delete Windows Volume Shadow Copies or disable recovery");
+        strong = true;
+    }
+    if let Some(e) = evasion {
+        flag!(50, false, "Defense Evasion", format!("Windows Defender tampering command: {}", e), "defense_evasion", 80, "Tampers with Windows Defender settings");
+    }
+    if persist.is_some() && (bare_injector || evasion.is_some()) {
+        flag!(25, false, "Generic Malware / Trojan", "Autorun persistence alongside other risky behavior", "persistence", 55, "Configures autorun persistence");
+    }
+
+    if heuristics {
+        let has_ps_hidden = f.any(&[196, 197] /* powershell|pwsh */) && f.any(&[198, 199, 200, 201, 202] /* -encodedcommand| -enc |-windowstyle hidden|-w hidden|-nop -w h */);
+        let cradle = f.any(&[203, 204, 205] /* downloadstring|downloadfile|downloaddata */)
+            && f.any(&[206, 207, 208, 209, 210, 211] /* invoke-expression|iex(|iex (|iex $|| iex|.invokescript( */)
+            && (class == FileClass::Script || f.any(&[196, 212] /* powershell|net.webclient */));
+        let rev_shell = f.any(&[213] /* net.sockets.tcpclient */) && f.any(&[214] /* getstream() */) && f.any(&[206, 215, 207] /* invoke-expression|iex $data|iex( */);
+        if has_ps_hidden && cradle {
+            flag!(78, true, "PowerShell Dropper / Cradle", "Hidden/encoded PowerShell download-and-execute cradle detected", "network_dropper", 85, "Downloads and executes remote payload via hidden PowerShell");
+        } else if cradle {
+            flag!(58, true, "Trojan Dropper", "PowerShell download-and-execute cradle detected", "network_dropper", 75, "Fetches remote payload from network and invokes local execution");
         }
-        let _ = pe;
+        if rev_shell {
+            flag!(75, true, "Reverse Shell Trojan", "TCP reverse shell socket + command execution pattern", "network_c2", 90, "Opens an interactive remote shell over a raw TCP socket");
+        }
+    }
+
+    // Riskware: cracks and risky packed tools. Review-worthy, not confirmed malware.
+    if is_pe {
+        if is_crack_context(&loc) {
+            flag!(55, false, "Riskware / Crack", "Executable named or stored as a software crack or key generator", "riskware", 55, "Cracks and key generators are a common carrier for malware");
+        } else if is_risky_tool_name(&loc) && (pack_score >= 50 || shannon_entropy(&data[..data.len().min(2 * 1024 * 1024)]) >= 7.2) {
+            flag!(55, false, "Riskware / Packed Tool", "Packed executable whose name suggests an account or token abuse tool", "riskware", 55, "Packed tool associated with account or token abuse");
+        }
     }
 
     // --- D. Bundled & User YARA Rules ---
     let mut yara_rule_names: Vec<String> = Vec::new();
-    let mut yara_harm_categories: Vec<(String, String)> = Vec::new();
+    let mut yara_harm: Vec<(String, String)> = Vec::new();
+    let community_ok = community_rules_apply(class, &loc, data);
     if let Some(engine) = yara {
-        for ym in engine.scan_bytes(data) {
+        let has_user_rules = engine.rules.len() > engine.bundled_rule_count;
+        let hits = if heuristics || community_ok || has_user_rules { engine.scan_bytes(&data[..data.len().min(25 * 1024 * 1024)]) } else { Vec::new() };
+        for ym in hits {
+            if (ym.is_community && !community_ok) || (ym.is_bundled && !ym.is_community && !heuristics) {
+                continue;
+            }
             yara_rule_names.push(ym.rule_name.clone());
             if let Some(ref hc) = ym.harm_category {
-                yara_harm_categories.push((hc.clone(), ym.rule_name.clone()));
+                yara_harm.push((hc.clone(), ym.rule_name.clone()));
             }
             let indicator = match &ym.description {
                 Some(d) => format!("YARA rule '{}': {}", ym.rule_name, d),
-                None => format!(
-                    "YARA rule '{}' matched ({})",
-                    ym.rule_name,
-                    ym.matched_strings.join(", ")
-                ),
+                None => format!("YARA rule '{}' matched ({})", ym.rule_name, ym.matched_strings.join(", ")),
             };
-            let hint = ym
-                .classification_hint
-                .as_deref()
-                .unwrap_or("malicious")
-                .to_ascii_lowercase();
+            let hint = ym.classification_hint.as_deref().unwrap_or("malicious").to_ascii_lowercase();
             if hint.contains("cheat") {
                 cheat_score += 75;
                 cheat_indicators.push(indicator);
-                if cheat_family.is_none() {
-                    cheat_family = Some(format!("YARA: {}", ym.rule_name));
-                }
+                cheat_family.get_or_insert_with(|| format!("YARA: {}", ym.rule_name));
             } else if hint.contains("pack") || hint.contains("obfusc") {
                 pack_score += 75;
                 pack_indicators.push(indicator);
-                if pack_family.is_none() {
-                    pack_family = Some(format!("YARA: {}", ym.rule_name));
-                }
+                pack_family.get_or_insert_with(|| format!("YARA: {}", ym.rule_name));
             } else {
                 mal_score += 80;
-                mal_indicators.push(indicator);
-                if mal_family.is_none() {
-                    mal_family = Some(format!("YARA: {}", ym.rule_name));
+                weak_only = false;
+                if ym.is_community && ym.score >= 80 && ym.quality >= 80 {
+                    strong = true;
+                    behavior_tags.push(BehaviorTag { tag: FAMILY_TAG, risk_points: 80, detail: "High-confidence malware family signature".to_string() });
                 }
+                mal_indicators.insert(0, indicator);
+                mal_family = Some(format!("YARA: {}", ym.rule_name));
             }
-            behavior_tags.push(BehaviorTag {
-                tag: "yara_rule_match",
-                risk_points: 72,
-                detail: format!("Matched custom YARA rule '{}'", ym.rule_name),
-            });
+            if !ym.is_bundled {
+                behavior_tags.push(BehaviorTag { tag: USER_RULE_TAG, risk_points: 72, detail: format!("Matched your YARA rule '{}'", ym.rule_name) });
+            }
+            behavior_tags.push(BehaviorTag { tag: "yara_rule_match", risk_points: 72, detail: format!("Matched YARA rule '{}'", ym.rule_name) });
         }
     }
 
-    // --- E. Cheat-Harm Evaluation (stealers, webhooks, miners, clippers, RATs, persistence) ---
-    let harm_reasons = evaluate_cheat_harm(&joined_lower, &imported_funcs, &yara_harm_categories);
+    for (cat, rule_name) in &yara_harm {
+        let (cat, summary) = match cat.as_str() {
+            "discord_token_theft" => ("discord_token_theft", "steals Discord token"),
+            "webhook_exfil" => ("webhook_exfil", "exfiltrates via Discord webhook"),
+            "telegram_exfil" => ("telegram_exfil", "exfiltrates via Telegram bot"),
+            "browser_credential_theft" => ("browser_credential_theft", "steals browser passwords/cookies"),
+            "crypto_clipper" => ("crypto_clipper", "swaps crypto wallet addresses in clipboard"),
+            "crypto_miner" => ("crypto_miner", "embeds a crypto miner"),
+            "ransomware_pattern" => ("ransomware_pattern", "ransomware / shadow-copy wiper pattern"),
+            "rat_stealer_family" => ("rat_remote_access", "contains RAT/stealer payload"),
+            other => (other, "matched harmful YARA rule"),
+        };
+        harm.0.retain(|h| !(h.category == cat && h.severity != "harmful"));
+        harm.push(cat, summary, format!("Matched Vigil YARA rule '{}'", rule_name), "harmful");
+    }
+
+    let mut harm_reasons = harm.0;
     let has_harmful_reason = harm_reasons.iter().any(|h| h.severity == "harmful");
     let has_suspicious_reason = harm_reasons.iter().any(|h| h.severity == "suspicious");
     if has_harmful_reason {
         mal_score += 75;
-        for hr in &harm_reasons {
-            if hr.severity == "harmful" {
-                mal_indicators.push(format!("Cheat-harm check: {} ({})", hr.summary, hr.evidence));
-                behavior_tags.push(BehaviorTag {
-                    tag: "cheat_harm_trait",
-                    risk_points: 88,
-                    detail: format!("Harmful trait: {} ({})", hr.summary, hr.evidence),
-                });
-            }
+        weak_only = false;
+        if harm_reasons.iter().filter(|h| h.severity == "harmful").count() >= 2 {
+            strong = true;
         }
-        if mal_family.is_none() {
-            if let Some(first) = harm_reasons.iter().find(|h| h.severity == "harmful") {
-                mal_family = Some(format!("Harmful Payload ({})", first.summary));
-            }
+        for hr in harm_reasons.iter().filter(|h| h.severity == "harmful") {
+            mal_indicators.push(format!("Cheat-harm check: {} ({})", hr.summary, hr.evidence));
+            behavior_tags.push(BehaviorTag { tag: "cheat_harm_trait", risk_points: 88, detail: format!("Harmful trait: {} ({})", hr.summary, hr.evidence) });
+            mal_family.get_or_insert_with(|| format!("Harmful Payload ({})", hr.summary));
         }
     } else if has_suspicious_reason && cheat_score >= 40 {
         for hr in &harm_reasons {
             cheat_indicators.push(format!("Suspicious trait: {} ({})", hr.summary, hr.evidence));
         }
     }
-
-    // =========================================================================
-    // 3. Pick winning classification if above detection threshold (50)
-    // =========================================================================
-    const THRESHOLD: u16 = 50;
-    let best = [
-        (ClassificationKind::Malicious, mal_score),
-        (ClassificationKind::CheatLoader, cheat_score),
-        (ClassificationKind::ObfuscatedPacked, pack_score),
-    ]
-    .into_iter()
-    .max_by_key(|&(_, s)| s)?;
-
-    if best.1 < THRESHOLD {
-        return None;
+    if strong {
+        behavior_tags.push(BehaviorTag { tag: STRONG_TAG, risk_points: 80, detail: "High-confidence or corroborated malicious evidence".to_string() });
     }
+
+    // 3. Pick winning classification. Real malicious evidence outranks cheat and packer scores.
+    const THRESHOLD: u16 = 50;
+    let best = if mal_score >= THRESHOLD && (!weak_only || cheat_score < THRESHOLD || evasion.is_some()) {
+        (ClassificationKind::Malicious, mal_score)
+    } else if cheat_score >= THRESHOLD {
+        (ClassificationKind::CheatLoader, cheat_score)
+    } else if pack_score >= THRESHOLD {
+        (ClassificationKind::ObfuscatedPacked, pack_score)
+    } else {
+        return None;
+    };
+    if best.0 != ClassificationKind::CheatLoader && !has_harmful_reason {
+        harm_reasons.clear();
+    }
+    let extracted_strings = strings();
 
     let confidence = (best.1.min(99)) as u8;
     let primary_harm = harm_reasons
@@ -967,7 +792,11 @@ pub fn analyze_bytes_with_yara(
                     mal_indicators.first().cloned().unwrap_or_default()
                 )
             };
-            (Some(fam), mal_indicators, desc, ThreatVerdict::Harmful, vlabel)
+            if weak_only {
+                (Some(fam.clone()), mal_indicators, desc, ThreatVerdict::Suspicious, format!("Suspicious ({})", fam))
+            } else {
+                (Some(fam), mal_indicators, desc, ThreatVerdict::Harmful, vlabel)
+            }
         }
         ClassificationKind::CheatLoader => {
             let fam = cheat_family.clone().unwrap_or_else(|| "Cheat Loader / Injector".to_string());
@@ -1045,4 +874,48 @@ pub fn analyze_bytes_with_yara(
         verdict_label,
         harm_reasons,
     })
+}
+
+const STRONG_TAG: &str = "strong_evidence";
+const FAMILY_TAG: &str = "family_signature";
+const USER_RULE_TAG: &str = "user_yara_rule";
+
+/// Install locations where a validly signed binary is expected.
+pub fn is_known_good_location(path: &Path) -> bool {
+    let n = norm_path(path);
+    if any_in(&n, &["\\temp\\", "\\downloads\\", "\\users\\public\\", "\\windows\\tasks\\", "\\..\\"]) {
+        return false;
+    }
+    let rest = n.get(3..).unwrap_or("");
+    rest.starts_with("\\windows\\")
+        || rest.starts_with("\\program files\\")
+        || rest.starts_with("\\program files (x86)\\")
+        || rest.starts_with("\\programdata\\")
+        || any_in(&n, &["\\appdata\\local\\", "\\appdata\\roaming\\", "\\steamapps\\common\\", "\\windowsapps\\"])
+}
+
+/// Whether a detection should survive what is known about the file's signature.
+/// Callers must not apply this to known-malware hash hits.
+pub fn survives_trust(hit: &AnalysisHit, path: &Path, sig: &AuthenticodeInfo) -> bool {
+    let tagged = |t: &str| hit.behavior_tags.iter().any(|b| b.tag == t);
+    if tagged(USER_RULE_TAG) || tagged("known_malware_signature") || tagged("known_malware_hash") {
+        return true;
+    }
+    match sig.status {
+        SignatureStatus::Trusted => {
+            if hit.verdict != ThreatVerdict::Harmful || !tagged(STRONG_TAG) {
+                return false;
+            }
+            let signer = sig.signer.as_deref().unwrap_or("").to_ascii_lowercase();
+            let platform_vendor = signer.contains("o=microsoft corporation") || signer.starts_with("microsoft ");
+            // In install locations only a high-confidence family signature still counts.
+            if platform_vendor || is_known_good_location(path) {
+                return !platform_vendor && tagged(FAMILY_TAG);
+            }
+            true
+        }
+        // An unverified certificate (archive members) only silences circumstantial findings.
+        SignatureStatus::SignedUnverified => hit.verdict == ThreatVerdict::Harmful,
+        _ => true,
+    }
 }

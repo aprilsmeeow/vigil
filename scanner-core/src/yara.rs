@@ -15,6 +15,7 @@
 //!   - 'filesize < N [KB|MB]', 'filesize > N [KB|MB]'
 //!   - 'uint16(offset) == 0x5A4D', 'uint32(offset) == 0x...'
 
+use crate::yara_cond::{self, Cond};
 use crate::models::{YaraLoadError, YaraRuleSummary, YaraStatusReport};
 use regex::Regex;
 use std::borrow::Cow;
@@ -59,11 +60,17 @@ pub struct YaraRule {
     pub classification_hint: Option<String>,
     pub harm_category: Option<String>,
     pub is_bundled: bool,
+    /// YARA-Forge confidence score (0 when absent).
+    pub score: u8,
+    pub quality: u8,
+    tags: String,
+    /// Curated community rule (subject to file-type and trust gating).
+    pub is_community: bool,
     requires_mz_header: bool,
     max_filesize: Option<u64>,
     has_regex: bool,
     strings: Vec<(String, YaraPattern)>,
-    condition: String,
+    condition: Cond,
 }
 
 #[derive(Debug, Clone)]
@@ -73,6 +80,10 @@ pub struct YaraMatch {
     pub classification_hint: Option<String>,
     pub harm_category: Option<String>,
     pub matched_strings: Vec<String>,
+    pub is_bundled: bool,
+    pub is_community: bool,
+    pub score: u8,
+    pub quality: u8,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -165,8 +176,14 @@ impl YaraEngine {
         engine.rules.append(&mut cheat_rules);
 
         let comm_src = gunzip_to_string(BUNDLED_COMMUNITY_YAR_GZ);
-        let (mut comm_rules, comm_skipped) =
+        let (mut comm_rules, mut comm_skipped) =
             parse_yara_source_tolerant(&comm_src, "bundled:community_rules.yar", true);
+        let before = comm_rules.len();
+        comm_rules.retain(|r| community_rule_rejection(r).is_none());
+        comm_skipped += before - comm_rules.len();
+        for r in &mut comm_rules {
+            r.is_community = true;
+        }
         engine.bundled_rule_count += comm_rules.len();
         engine.skipped_bundled_count += comm_skipped;
         engine.rules.append(&mut comm_rules);
@@ -197,10 +214,16 @@ impl YaraEngine {
                 }
                 let path_str = entry.path().to_string_lossy().to_string();
                 match fs::read_to_string(entry.path()) {
-                    Ok(content) => match parse_yara_source(&content, &path_str) {
-                        Ok(mut parsed) => {
+                    Ok(content) => match parse_rules(&content, &path_str, false) {
+                        Ok((mut parsed, failed)) => {
                             self.user_rule_count += parsed.len();
                             self.rules.append(&mut parsed);
+                            for e in failed {
+                                self.errors.push(YaraLoadError {
+                                    file_path: path_str.clone(),
+                                    error: format!("Skipped rule that can't be evaluated: {}", e),
+                                });
+                            }
                         }
                         Err(e) => self.errors.push(YaraLoadError {
                             file_path: path_str,
@@ -334,24 +357,33 @@ impl YaraEngine {
 }
 
 fn strip_comments(src: &str) -> String {
-    let mut out = String::with_capacity(src.len());
+    let mut out: Vec<u8> = Vec::with_capacity(src.len());
     let bytes = src.as_bytes();
     let mut i = 0;
     let mut in_quote = false;
     while i < bytes.len() {
-        if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
-            in_quote = !in_quote;
-            out.push('"');
+        let c = bytes[i];
+        if in_quote {
+            out.push(c);
+            if c == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1]);
+                i += 2;
+                continue;
+            }
+            if c == b'"' || c == b'\n' {
+                in_quote = false;
+            }
             i += 1;
             continue;
         }
-        if !in_quote && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+        if c == b'"' {
+            in_quote = true;
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'/') {
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
-        }
-        if !in_quote && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        } else if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
             i += 2;
             while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
@@ -359,29 +391,44 @@ fn strip_comments(src: &str) -> String {
             i = (i + 2).min(bytes.len());
             continue;
         }
-        out.push(bytes[i] as char);
+        out.push(c);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Parse every rule block, returning the usable rules and the reasons others were rejected.
+fn parse_rules(src: &str, file_path: &str, is_bundled: bool) -> Result<(Vec<YaraRule>, Vec<String>), String> {
+    let clean = strip_comments(src);
+    let rule_re = Regex::new(
+        r"(?s)((?:(?:private|global)\s+)*)\brule\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^{]*)?\{(.*?)\n\s*\}",
+    )
+    .map_err(|e| e.to_string())?;
+    let mut rules = Vec::new();
+    let mut failed = Vec::new();
+    for cap in rule_re.captures_iter(&clean) {
+        let name = &cap[2];
+        if !cap[1].trim().is_empty() {
+            failed.push(format!("Rule '{}': private/global rules are not supported", name));
+            continue;
+        }
+        match parse_single_rule(name, &cap[3], file_path, is_bundled) {
+            Ok(rule) => rules.push(rule),
+            Err(e) => failed.push(e),
+        }
+    }
+    if rules.is_empty() && failed.is_empty() && !clean.trim().is_empty() {
+        return Err("No valid YARA rule blocks found (expected 'rule Name { ... }')".to_string());
+    }
+    Ok((rules, failed))
 }
 
 pub fn parse_yara_source(src: &str, file_path: &str) -> Result<Vec<YaraRule>, String> {
-    let clean = strip_comments(src);
-    let rule_re = Regex::new(r"(?s)rule\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^{]*)?\{(.*?)\n\s*\}")
-        .map_err(|e| e.to_string())?;
-
-    let mut rules = Vec::new();
-    for cap in rule_re.captures_iter(&clean) {
-        let name = cap[1].to_string();
-        let body = &cap[2];
-        let rule = parse_single_rule(&name, body, file_path, false)?;
-        rules.push(rule);
+    let (rules, failed) = parse_rules(src, file_path, false)?;
+    match failed.into_iter().next() {
+        Some(e) => Err(e),
+        None => Ok(rules),
     }
-
-    if rules.is_empty() && !clean.trim().is_empty() {
-        return Err("No valid YARA rule blocks found (expected 'rule Name { ... }')".to_string());
-    }
-    Ok(rules)
 }
 
 pub fn parse_yara_source_tolerant(
@@ -389,44 +436,70 @@ pub fn parse_yara_source_tolerant(
     file_path: &str,
     is_bundled: bool,
 ) -> (Vec<YaraRule>, usize) {
-    let clean = strip_comments(src);
-    let rule_re = match Regex::new(r"(?s)rule\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^{]*)?\{(.*?)\n\s*\}") {
-        Ok(r) => r,
-        Err(_) => return (Vec::new(), 0),
-    };
-
-    let mut rules = Vec::new();
-    let mut skipped = 0usize;
-    for cap in rule_re.captures_iter(&clean) {
-        let name = cap[1].to_string();
-        let body = &cap[2];
-        match parse_single_rule(&name, body, file_path, is_bundled) {
-            Ok(rule) => rules.push(rule),
-            Err(_) => skipped += 1,
-        }
+    match parse_rules(src, file_path, is_bundled) {
+        Ok((rules, failed)) => (rules, failed.len()),
+        Err(_) => (Vec::new(), 0),
     }
-    (rules, skipped)
 }
 
-fn detect_fast_preconditions(cond: &str) -> (bool, Option<u64>) {
-    let low = cond.to_ascii_lowercase();
-    let has_top_or = split_top_level_kw(&low, "or").is_some();
-    if has_top_or {
-        return (false, None);
+const MIN_COMMUNITY_SCORE: u8 = 70;
+const MIN_COMMUNITY_QUALITY: u8 = 70;
+/// A rule that can fire on one literal shorter than this is too weak to ship.
+const MIN_SINGLE_LITERAL: usize = 12;
+
+/// Community rules whose strings are ordinary WMI/registry lookups used by legitimate software.
+const NOISY_COMMUNITY_RULES: &[&str] = &[
+    "SEKOIA_Rat_Win_Reverserat",
+    "TELEKOM_SECURITY_Get_Windows_Proxy_Configuration",
+];
+
+/// Why a bundled community rule is left out, if it is.
+fn community_rule_rejection(r: &YaraRule) -> Option<&'static str> {
+    if r.score < MIN_COMMUNITY_SCORE || r.quality < MIN_COMMUNITY_QUALITY {
+        return Some("missing or low score/quality metadata");
     }
-    let requires_mz = low.contains("uint16(0) == 0x5a4d") || low.contains("uint16(0)==0x5a4d");
-    let mut max_sz: Option<u64> = None;
-    if let Some(pos) = low.find("filesize <") {
-        let rest = low[pos + 10..].trim();
-        let tok = rest
-            .split(|c: char| c.is_whitespace() || c == ')' || c == '&')
-            .next()
-            .unwrap_or("");
-        if let Some(v) = parse_size_bytes(tok) {
-            max_sz = Some(v);
-        }
+    if NOISY_COMMUNITY_RULES.contains(&r.name.as_str()) {
+        return Some("known noisy rule");
     }
-    (requires_mz, max_sz)
+    let tags: Vec<String> = r.tags.split(',').map(|t| t.trim().to_ascii_uppercase()).filter(|t| !t.is_empty()).collect();
+    let has_tag = |t: &str| tags.iter().any(|x| x == t);
+    if has_tag("LOG") || has_tag("HACKTOOL") || has_tag("CAPABILITY") || has_tag("ARTIFACT") {
+        return Some("non-detection tag");
+    }
+    if has_tag("MEMORY") && !has_tag("FILE") {
+        return Some("memory-only rule");
+    }
+    let low = r.name.to_ascii_lowercase();
+    let parts: Vec<&str> = low.split('_').collect();
+    let noisy = [
+        "susp", "suspicious", "generic", "gen", "hunting", "hunt", "indicator", "indicators", "pua",
+        "hacktool", "tool", "informational", "log", "logs", "vuln", "memoryonly", "general", "possible",
+    ];
+    if parts.iter().any(|p| noisy.contains(p)) {
+        return Some("heuristic, tool or hunting rule");
+    }
+    if parts.contains(&"hktl") && !low.contains("cobaltstrike") {
+        return Some("hack tool rule");
+    }
+    if parts.iter().any(|p| matches!(*p, "linux" | "lnx" | "lin" | "macos" | "mac" | "elf" | "apk" | "android")) {
+        return Some("non-Windows rule");
+    }
+    if r.condition.may_match_empty() {
+        return Some("can match without any string");
+    }
+    let lens: Vec<usize> = r
+        .strings
+        .iter()
+        .map(|(_, p)| match p {
+            YaraPattern::Text { raw, .. } => raw.len(),
+            YaraPattern::Hex(h) => h.iter().flatten().count(),
+            YaraPattern::Regex(_) => 0,
+        })
+        .collect();
+    if r.condition.weakest_single(&lens).is_some_and(|n| n < MIN_SINGLE_LITERAL) {
+        return Some("fires on a single short string");
+    }
+    None
 }
 
 fn parse_single_rule(
@@ -485,19 +558,42 @@ fn parse_single_rule(
         }
     }
 
-    let mut strings = Vec::new();
-    let mut has_regex = false;
-    for line in &string_lines {
-        if let Some((id, pat)) = parse_string_def(line)? {
-            if matches!(pat, YaraPattern::Regex(_)) {
-                has_regex = true;
+    let (mut score, mut quality, mut tags) = (0u8, 0u8, String::new());
+    for line in &meta_lines {
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim().trim_matches('"');
+            match k.trim() {
+                "score" => score = v.parse::<u32>().unwrap_or(0).min(100) as u8,
+                "quality" => quality = v.parse::<u32>().unwrap_or(0).min(100) as u8,
+                "tags" => tags = v.to_string(),
+                _ => {}
             }
-            strings.push((id, pat));
         }
     }
 
-    let condition = cond_lines.join(" ");
-    let (requires_mz_header, max_filesize) = detect_fast_preconditions(&condition);
+    let mut strings: Vec<(String, YaraPattern)> = Vec::new();
+    let mut has_regex = false;
+    for line in &string_lines {
+        let (mut id, pat) = parse_string_def(line)?.ok_or_else(|| {
+            format!("Rule '{}': unsupported multi-line string definition", name)
+        })?;
+        if matches!(pat, YaraPattern::Regex(_)) {
+            has_regex = true;
+        }
+        // Anonymous '$' strings each need their own identity.
+        if id == "$" {
+            id = format!("$#{}", strings.len());
+        } else if strings.iter().any(|(o, _)| *o == id) {
+            return Err(format!("Rule '{}': duplicate string '{}'", name, id));
+        }
+        strings.push((id, pat));
+    }
+
+    let ids: Vec<String> = strings.iter().map(|(i, _)| i.clone()).collect();
+    let condition = yara_cond::compile(&cond_lines.join(" "), &ids)
+        .map_err(|e| format!("Rule '{}': {}", name, e))?;
+    let (mut requires_mz_header, mut max_filesize) = (false, None);
+    condition.preconditions(&mut requires_mz_header, &mut max_filesize);
 
     Ok(YaraRule {
         name: name.to_string(),
@@ -506,6 +602,10 @@ fn parse_single_rule(
         classification_hint,
         harm_category,
         is_bundled,
+        score,
+        quality,
+        tags,
+        is_community: false,
         requires_mz_header,
         max_filesize,
         has_regex,
@@ -525,28 +625,52 @@ fn parse_string_def(line: &str) -> Result<Option<(String, YaraPattern)>, String>
     let rhs = line[eq_pos + 1..].trim();
 
     if rhs.starts_with('"') {
-        let mut end = None;
         let bytes = rhs.as_bytes();
+        let mut val: Vec<u8> = Vec::new();
         let mut i = 1;
-        while i < bytes.len() {
-            if bytes[i] == b'"' && bytes[i - 1] != b'\\' {
-                end = Some(i);
-                break;
+        loop {
+            match bytes.get(i) {
+                None => return Err(format!("Unterminated string literal in {}", line)),
+                Some(b'"') => break,
+                Some(b'\\') => {
+                    let e = *bytes.get(i + 1).ok_or_else(|| format!("Bad escape in {}", line))?;
+                    i += 2;
+                    match e {
+                        b'n' => val.push(b'\n'),
+                        b'r' => val.push(b'\r'),
+                        b't' => val.push(b'\t'),
+                        b'\\' | b'"' => val.push(e),
+                        b'x' => {
+                            let h = rhs.get(i..i + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+                            val.push(h.ok_or_else(|| format!("Bad hex escape in {}", line))?);
+                            i += 2;
+                        }
+                        _ => return Err(format!("Unsupported escape in {}", line)),
+                    }
+                }
+                Some(&b) => {
+                    val.push(b);
+                    i += 1;
+                }
             }
-            i += 1;
         }
-        let end = end.ok_or_else(|| format!("Unterminated string literal in {}", line))?;
-        let raw = rhs[1..end]
-            .replace("\\n", "\n")
-            .replace("\\r", "\r")
-            .replace("\\t", "\t")
-            .replace("\\\\", "\\")
-            .replace("\\\"", "\"");
-        let mods = rhs[end + 1..].to_ascii_lowercase();
-        let nocase = mods.contains("nocase");
-        let wide = mods.contains("wide");
-        let ascii = mods.contains("ascii") || !wide;
-        let fullword = mods.contains("fullword");
+        if val.is_empty() {
+            return Err(format!("Empty string in {}", line));
+        }
+        let raw = String::from_utf8(val).map_err(|_| format!("Unsupported binary escape in {}", line))?;
+        let mods = rhs[i + 1..].to_ascii_lowercase();
+        let (mut nocase, mut wide, mut has_ascii, mut fullword) = (false, false, false, false);
+        for m in mods.split_whitespace() {
+            match m {
+                "nocase" => nocase = true,
+                "wide" => wide = true,
+                "ascii" => has_ascii = true,
+                "fullword" => fullword = true,
+                "private" => {}
+                _ => return Err(format!("Unsupported string modifier '{}' in {}", m, line)),
+            }
+        }
+        let ascii = has_ascii || !wide;
         let raw_lower: Vec<u8> = raw.bytes().map(|b| b.to_ascii_lowercase()).collect();
         let wide_exact: Vec<u8> = raw.bytes().flat_map(|b| [b, 0u8]).collect();
         return Ok(Some((
@@ -572,11 +696,16 @@ fn parse_string_def(line: &str) -> Result<Option<(String, YaraPattern)>, String>
         for tok in inner.split_whitespace() {
             if tok == "??" {
                 bytes.push(None);
+            } else if tok.len() != 2 {
+                return Err(format!("Unsupported hex token '{}' in {}", tok, line));
             } else {
                 let b = u8::from_str_radix(tok, 16)
                     .map_err(|_| format!("Invalid hex byte '{}' in {}", tok, line))?;
                 bytes.push(Some(b));
             }
+        }
+        if !rhs[close + 1..].trim().is_empty() || bytes.is_empty() {
+            return Err(format!("Unsupported hex pattern in {}", line));
         }
         return Ok(Some((id, YaraPattern::Hex(bytes))));
     }
@@ -587,12 +716,23 @@ fn parse_string_def(line: &str) -> Result<Option<(String, YaraPattern)>, String>
             .map(|p| p + 1)
             .ok_or_else(|| format!("Unterminated regex in {}", line))?;
         let pat_str = &rhs[1..last_slash];
-        let flags = &rhs[last_slash + 1..];
-        let final_pat = if flags.contains('i') {
-            format!("(?i){}", pat_str)
-        } else {
-            pat_str.to_string()
-        };
+        let flags = rhs[last_slash + 1..].trim();
+        let mut fl = String::new();
+        let letters: String = flags.chars().take_while(|c| !c.is_whitespace()).collect();
+        for f in letters.chars() {
+            if f != 'i' && f != 's' {
+                return Err(format!("Unsupported regex flag in {}", line));
+            }
+            fl.push(f);
+        }
+        for m in flags[letters.len()..].split_whitespace() {
+            match m {
+                "nocase" => fl.push('i'),
+                "ascii" | "private" => {}
+                _ => return Err(format!("Unsupported regex modifier '{}' in {}", m, line)),
+            }
+        }
+        let final_pat = if fl.is_empty() { pat_str.to_string() } else { format!("(?{}){}", fl, pat_str) };
         let re = Regex::new(&final_pat).map_err(|e| format!("Invalid regex in {}: {}", line, e))?;
         return Ok(Some((id, YaraPattern::Regex(re))));
     }
@@ -622,7 +762,9 @@ impl YaraRule {
                         };
                     }
                     if !hit && *wide {
-                        hit = if *nocase {
+                        hit = if *fullword {
+                            contains_wide_fw(data, wide_exact, *nocase)
+                        } else if *nocase {
                             contains_wide_nocase(data, raw_lower)
                         } else {
                             contains_bytes_fw(data, wide_exact, false)
@@ -637,24 +779,28 @@ impl YaraRule {
     }
 
     fn evaluate_with(&self, data: &[u8], mut test: impl FnMut(usize, &YaraPattern) -> bool) -> Option<YaraMatch> {
-        let mut matches_map: HashMap<String, bool> = HashMap::with_capacity(self.strings.len());
+        let mut matches_map = Vec::with_capacity(self.strings.len());
         let mut matched_names = Vec::new();
 
         for (si, (id, pat)) in self.strings.iter().enumerate() {
             let matched = test(si, pat);
-            matches_map.insert(id.clone(), matched);
+            matches_map.push(matched);
             if matched {
                 matched_names.push(id.clone());
             }
         }
 
-        if eval_condition(&self.condition, data, &matches_map) {
+        if self.condition.eval(data, &matches_map) {
             Some(YaraMatch {
                 rule_name: self.name.clone(),
                 description: self.description.clone(),
                 classification_hint: self.classification_hint.clone(),
                 harm_category: self.harm_category.clone(),
                 matched_strings: matched_names,
+                is_bundled: self.is_bundled,
+                is_community: self.is_community,
+                score: self.score,
+                quality: self.quality,
             })
         } else {
             None
@@ -689,8 +835,9 @@ impl Atom {
                 let n = raw.len();
                 (*nocase || &data[at..at + n] == raw.as_bytes()) && word_ok(n, *fullword)
             }
-            (YaraPattern::Text { wide_exact, nocase, .. }, AtomKind::Wide) => {
-                *nocase || &data[at..at + wide_exact.len()] == wide_exact.as_slice()
+            (YaraPattern::Text { wide_exact, nocase, fullword, .. }, AtomKind::Wide) => {
+                (*nocase || &data[at..at + wide_exact.len()] == wide_exact.as_slice())
+                    && (!*fullword || wide_word_ok(data, at, wide_exact.len()))
             }
             (YaraPattern::Hex(seq), AtomKind::Hex(off)) => {
                 let Some(start) = at.checked_sub(off) else { return false };
@@ -736,7 +883,7 @@ impl MatchIndex {
         for (ri, r) in rules.iter().enumerate() {
             rule_offsets.push(total);
             total += r.strings.len();
-            let mut direct = r.has_regex || may_match_without_strings(&r.condition, &r.strings);
+            let mut direct = r.has_regex || r.condition.may_match_empty();
             for (si, (_, p)) in r.strings.iter().enumerate() {
                 let atom = |kind| Atom { rule: ri, string: si, kind };
                 match p {
@@ -777,31 +924,19 @@ impl MatchIndex {
     }
 }
 
-/// True unless the condition provably needs at least one matched string.
-/// Mirrors eval_condition, assuming every data-dependent leaf holds.
-fn may_match_without_strings(expr: &str, strings: &[(String, YaraPattern)]) -> bool {
-    let s = expr.trim();
-    if s.is_empty() {
+fn wide_word_ok(d: &[u8], at: usize, n: usize) -> bool {
+    let word = |i: usize| d.get(i + 1) == Some(&0) && is_word_byte(d[i]);
+    !(at >= 2 && word(at - 2)) && !word(at + n)
+}
+
+fn contains_wide_fw(d: &[u8], w: &[u8], nocase: bool) -> bool {
+    if w.is_empty() || w.len() > d.len() {
         return false;
     }
-    if s.starts_with('(') && s.ends_with(')') && is_balanced_outer_parens(s) {
-        return may_match_without_strings(&s[1..s.len() - 1], strings);
-    }
-    if let Some((l, r)) = split_top_level_kw(s, "or") {
-        return may_match_without_strings(l, strings) || may_match_without_strings(r, strings);
-    }
-    if let Some((l, r)) = split_top_level_kw(s, "and") {
-        return may_match_without_strings(l, strings) && may_match_without_strings(r, strings);
-    }
-    if s.starts_with("not ") {
-        return true;
-    }
-    let low = s.to_ascii_lowercase();
-    if low.starts_with("filesize") || low.starts_with("uint16(") || low.starts_with("uint32(") {
-        return true;
-    }
-    let none: HashMap<String, bool> = strings.iter().map(|(id, _)| (id.clone(), false)).collect();
-    eval_condition(s, &[], &none)
+    (0..=d.len() - w.len()).any(|i| {
+        let s = &d[i..i + w.len()];
+        (if nocase { s.eq_ignore_ascii_case(w) } else { s == w }) && wide_word_ok(d, i, w.len())
+    })
 }
 
 #[inline]
@@ -918,208 +1053,6 @@ fn contains_hex_pattern(haystack: &[u8], pattern: &[Option<u8>]) -> bool {
     false
 }
 
-fn eval_quantifier_set(
-    quant_str: &str,
-    set_inner: &str,
-    matches: &HashMap<String, bool>,
-) -> bool {
-    let mut matched = 0usize;
-    let mut total = 0usize;
-
-    for raw_item in set_inner.split(',') {
-        let item = raw_item.trim();
-        if item.is_empty() {
-            continue;
-        }
-        if let Some(prefix) = item.strip_suffix('*') {
-            for (k, &v) in matches {
-                if k.starts_with(prefix) {
-                    total += 1;
-                    if v {
-                        matched += 1;
-                    }
-                }
-            }
-        } else if item.starts_with('$') {
-            total += 1;
-            if *matches.get(item).unwrap_or(&false) {
-                matched += 1;
-            }
-        }
-    }
-
-    let q = quant_str.trim().to_ascii_lowercase();
-    if q == "any" {
-        matched > 0
-    } else if q == "all" {
-        total > 0 && matched == total
-    } else if let Ok(n) = q.parse::<usize>() {
-        matched >= n
-    } else {
-        false
-    }
-}
-
-fn eval_condition(expr: &str, data: &[u8], matches: &HashMap<String, bool>) -> bool {
-    let s = expr.trim();
-    if s.is_empty() {
-        return false;
-    }
-
-    if s.starts_with('(') && s.ends_with(')') && is_balanced_outer_parens(s) {
-        return eval_condition(&s[1..s.len() - 1], data, matches);
-    }
-
-    if let Some((lhs, rhs)) = split_top_level_kw(s, "or") {
-        return eval_condition(lhs, data, matches) || eval_condition(rhs, data, matches);
-    }
-
-    if let Some((lhs, rhs)) = split_top_level_kw(s, "and") {
-        return eval_condition(lhs, data, matches) && eval_condition(rhs, data, matches);
-    }
-
-    if let Some(rest) = s.strip_prefix("not ") {
-        return !eval_condition(rest, data, matches);
-    }
-
-    let low = s.to_ascii_lowercase();
-    let matched_count = matches.values().filter(|&&v| v).count();
-    let total_count = matches.len();
-
-    if low == "any of them" {
-        return matched_count > 0;
-    }
-    if low == "all of them" {
-        return total_count > 0 && matched_count == total_count;
-    }
-    if let Some(prefix) = low.strip_suffix(" of them") {
-        if let Ok(n) = prefix.trim().parse::<usize>() {
-            return matched_count >= n;
-        }
-    }
-
-    if let Some(of_pos) = low.find(" of (") {
-        if s.ends_with(')') {
-            let quant_part = &s[..of_pos];
-            let inner = &s[of_pos + 5..s.len() - 1];
-            return eval_quantifier_set(quant_part, inner, matches);
-        }
-    }
-
-    if s.starts_with('$') {
-        return *matches.get(s).unwrap_or(&false);
-    }
-
-    if low.starts_with("filesize") {
-        let rest = low.trim_start_matches("filesize").trim();
-        if let Some(rhs) = rest.strip_prefix("<=") {
-            return parse_size_bytes(rhs).map(|lim| data.len() as u64 <= lim).unwrap_or(false);
-        }
-        if let Some(rhs) = rest.strip_prefix(">=") {
-            return parse_size_bytes(rhs).map(|lim| data.len() as u64 >= lim).unwrap_or(false);
-        }
-        if let Some(rhs) = rest.strip_prefix('<') {
-            return parse_size_bytes(rhs).map(|lim| (data.len() as u64) < lim).unwrap_or(false);
-        }
-        if let Some(rhs) = rest.strip_prefix('>') {
-            return parse_size_bytes(rhs).map(|lim| (data.len() as u64) > lim).unwrap_or(false);
-        }
-    }
-
-    if low.starts_with("uint16(") || low.starts_with("uint32(") {
-        let is_32 = low.starts_with("uint32(");
-        if let Some(close) = low.find(')') {
-            let off_str = &low[7..close];
-            let off = parse_int(off_str).unwrap_or(usize::MAX as u64) as usize;
-            let rest = low[close + 1..].trim();
-            if let Some(val_str) = rest.strip_prefix("==") {
-                if let Some(expected) = parse_int(val_str) {
-                    if is_32 {
-                        if off + 4 <= data.len() {
-                            let actual = u32::from_le_bytes([
-                                data[off],
-                                data[off + 1],
-                                data[off + 2],
-                                data[off + 3],
-                            ]) as u64;
-                            return actual == expected;
-                        }
-                    } else if off + 2 <= data.len() {
-                        let actual = u16::from_le_bytes([data[off], data[off + 1]]) as u64;
-                        return actual == expected;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-
-    false
-}
-
-fn is_balanced_outer_parens(s: &str) -> bool {
-    let mut depth = 0i32;
-    for (i, ch) in s.chars().enumerate() {
-        if ch == '(' {
-            depth += 1;
-        } else if ch == ')' {
-            depth -= 1;
-            if depth == 0 && i < s.len() - 1 {
-                return false;
-            }
-        }
-    }
-    depth == 0
-}
-
-fn split_top_level_kw<'a>(s: &'a str, kw: &str) -> Option<(&'a str, &'a str)> {
-    let bytes = s.as_bytes();
-    let kw_len = kw.len();
-    let mut depth = 0i32;
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => depth += 1,
-            b')' => depth -= 1,
-            _ if depth == 0 && i + kw_len <= bytes.len() => {
-                let slice = &s[i..i + kw_len];
-                if slice.eq_ignore_ascii_case(kw) {
-                    let prev_ok = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b')';
-                    let next_ok = i + kw_len == bytes.len()
-                        || bytes[i + kw_len].is_ascii_whitespace()
-                        || bytes[i + kw_len] == b'(';
-                    if prev_ok && next_ok {
-                        return Some((s[..i].trim(), s[i + kw_len..].trim()));
-                    }
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    None
-}
-
-fn parse_size_bytes(s: &str) -> Option<u64> {
-    let t = s.trim().to_ascii_uppercase();
-    if let Some(n) = t.strip_suffix("MB") {
-        return n.trim().parse::<u64>().ok().map(|v| v * 1024 * 1024);
-    }
-    if let Some(n) = t.strip_suffix("KB") {
-        return n.trim().parse::<u64>().ok().map(|v| v * 1024);
-    }
-    parse_int(&t)
-}
-
-fn parse_int(s: &str) -> Option<u64> {
-    let t = s.trim();
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16).ok()
-    } else {
-        t.parse::<u64>().ok()
-    }
-}
-
 pub fn validate_yara_file(path: &Path) -> Result<usize, String> {
     let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let rules = parse_yara_source(&content, &path.to_string_lossy())?;
@@ -1134,17 +1067,39 @@ mod tests {
     fn bundled_community_and_cheat_harm_rules_load_cleanly() {
         let engine = YaraEngine::load_with_bundled(&[]);
         assert!(
-            engine.bundled_rule_count >= 500,
-            "Expected >= 500 bundled YARA rules, got {} (skipped {})",
+            engine.bundled_rule_count >= 250,
+            "Expected >= 250 bundled YARA rules, got {} (skipped {})",
             engine.bundled_rule_count,
             engine.skipped_bundled_count
         );
-        assert_eq!(engine.skipped_bundled_count, 0, "Bundled rules should all parse cleanly");
+        for r in engine.rules.iter().filter(|r| r.is_community) {
+            assert!(r.score >= 70 && r.quality >= 70, "{}", r.name);
+            assert!(!r.name.contains("_SUSP_"), "{}", r.name);
+        }
+        let (_, cheat_skipped) = parse_yara_source_tolerant(&gunzip_to_string(BUNDLED_CHEAT_HARM_YAR_GZ), "t", true);
+        assert_eq!(cheat_skipped, 0);
 
         let stealer_payload = b"MZ\x90\x00 discord\\Local Storage\\leveldb dQw4w9WgXcQ: https://discord.com/api/webhooks/123456/abcdef Login Data";
         let hits = engine.scan_bytes(stealer_payload);
         assert!(hits.iter().any(|h| h.rule_name == "Vigil_Discord_Token_Stealer"));
         assert!(hits.iter().any(|h| h.rule_name == "Vigil_Discord_Webhook_Exfiltration"));
+    }
+
+    #[test]
+    fn anonymous_strings_count_separately_and_unsupported_never_matches() {
+        let mut e = YaraEngine::default();
+        e.rules = parse_yara_source(
+            "rule anon {\nstrings:\n$ = \"alpha-one\"\n$ = \"beta-two\"\n$ = \"gamma\\\\\"\ncondition:\nall of them\n}\n",
+            "t",
+        )
+        .unwrap();
+        assert!(e.scan_bytes(b"only gamma\\ here").is_empty());
+        assert_eq!(e.scan_bytes(b"alpha-one beta-two gamma\\").len(), 1);
+        for c in ["not pe.is_dll", "not #a > 3", "$a or SomeOtherRule", "not $a at 0", "filesize < 1KB or for any i in (1..2) : (true)"] {
+            let src = format!("rule u {{\nstrings:\n$a = \"zzzz\"\ncondition:\n{}\n}}\n", c);
+            let (r, skipped) = parse_yara_source_tolerant(&src, "t", true);
+            assert!(r.is_empty() && skipped == 1, "{}", c);
+        }
     }
 
     fn summary(h: Vec<YaraMatch>) -> Vec<(String, Vec<String>)> {

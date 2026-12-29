@@ -28,9 +28,11 @@ pub mod scanner;
 pub mod schedule;
 pub mod secrets;
 pub mod settings;
+pub mod selfguard;
 pub mod severity;
 pub mod startup;
 pub mod yara;
+mod yara_cond;
 
 #[cfg(test)]
 mod tests {
@@ -104,7 +106,7 @@ mod tests {
 
         // 2. Malicious fixture (EICAR)
         let eicar_path = root.join("eicar_test.com");
-        fs::write(&eicar_path, EICAR_SIGNATURE).unwrap();
+        fs::write(&eicar_path, *EICAR_SIGNATURE).unwrap();
 
         // 3. Malicious PowerShell dropper fixture in a Temp-like subfolder
         let temp_sub = root.join("AppData").join("Local").join("Temp");
@@ -222,7 +224,7 @@ mod tests {
         let vault_bytes = fs::read(vault.vault_dir().join(&entry.vault_file_name)).unwrap();
         assert!(!vault_bytes
             .windows(EICAR_SIGNATURE.len())
-            .any(|w| w == EICAR_SIGNATURE));
+            .any(|w| w == *EICAR_SIGNATURE));
 
         // Listed in manifest
         assert_eq!(vault.list().unwrap().len(), 1);
@@ -246,7 +248,7 @@ mod tests {
         let scan_dir = dir.path().join("scan_target");
         fs::create_dir_all(&scan_dir).unwrap();
         let sample = scan_dir.join("eicar.txt");
-        fs::write(&sample, EICAR_SIGNATURE).unwrap();
+        fs::write(&sample, *EICAR_SIGNATURE).unwrap();
 
         let store = ScanHistoryStore::new(dir.path().join("data")).unwrap();
         let record = run_scan(
@@ -275,7 +277,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let scan_root = dir.path();
         let suspect = scan_root.join("eicar.com");
-        fs::write(&suspect, EICAR_SIGNATURE).unwrap();
+        fs::write(&suspect, *EICAR_SIGNATURE).unwrap();
 
         let vault_dir = scan_root.join("quarantine-vault");
         let vault = QuarantineVault::new(&vault_dir).unwrap();
@@ -372,8 +374,8 @@ rule Custom_Beacon_PE {
         use crate::allowlist::AllowlistStore;
         let dir = tempdir().unwrap();
         let sample = dir.path().join("eicar_safe.com");
-        fs::write(&sample, EICAR_SIGNATURE).unwrap();
-        let hash = sha256_hex(EICAR_SIGNATURE);
+        fs::write(&sample, *EICAR_SIGNATURE).unwrap();
+        let hash = sha256_hex(*EICAR_SIGNATURE);
 
         let store = AllowlistStore::new(dir.path().join("data")).unwrap();
         let entry = store
@@ -509,7 +511,7 @@ rule Custom_Beacon_PE {
     fn report_generation_outputs_valid_html_and_pdf() {
         use crate::report::{generate_html_report, generate_pdf_report};
         let dir = tempdir().unwrap();
-        fs::write(dir.path().join("eicar.com"), EICAR_SIGNATURE).unwrap();
+        fs::write(dir.path().join("eicar.com"), *EICAR_SIGNATURE).unwrap();
         let mut opts = ScanOptions::for_folder(dir.path(), vec![]);
         opts.include_startup_audit = true;
         opts.startup_sandbox_root = Some(dir.path().to_path_buf());
@@ -880,7 +882,7 @@ rule Custom_Beacon_PE {
         assert!(handle_watched_file_event(&dl_clean, &data_dir, None).is_empty());
 
         let dl_bad = dir.path().join("downloaded_eicar.com");
-        fs::write(&dl_bad, EICAR_SIGNATURE).unwrap();
+        fs::write(&dl_bad, *EICAR_SIGNATURE).unwrap();
         let bad_hits = handle_watched_file_event(&dl_bad, &data_dir, None);
         assert_eq!(bad_hits.len(), 1);
         assert!(!bad_hits[0].quarantined);

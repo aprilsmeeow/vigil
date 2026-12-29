@@ -4,7 +4,7 @@ Vigil is licensed under **GNU GPL-3.0-or-later**. All bundled detection datasets
 
 ## 1. Bundled Community YARA Rules (`scanner-core/data/community_rules.yar`)
 
-Curated from **YARA-Forge Core** (release `20261227`, https://github.com/YARAHQ/yara-forge, licensed under **GNU GPL-3.0**). Only upstream repositories with an explicit GPL-3.0-compatible license (MIT, BSD, Apache-2.0, GPL-3.0) and rules compatible with Vigil's pure-Rust YARA engine are included (535 rules total; all unlicensed repositories were excluded).
+Curated from **YARA-Forge Core** (release `20261227`, https://github.com/YARAHQ/yara-forge, licensed under **GNU GPL-3.0**). Only upstream repositories with an explicit GPL-3.0-compatible license (MIT, BSD, Apache-2.0, GPL-3.0) and rules compatible with Vigil's pure-Rust YARA engine are included (535 rules in the data file, of which 295 pass the runtime quality filter; all unlicensed repositories were excluded).
 
 | Repository | License | Bundled Rules | Source & Commit |
 | --- | --- | ---: | --- |

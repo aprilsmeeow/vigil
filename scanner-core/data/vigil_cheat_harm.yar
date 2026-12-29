@@ -32,7 +32,7 @@ rule Vigil_Discord_Webhook_Exfiltration
         $w2 = "discordapp.com/api/webhooks/" nocase ascii wide
         $s1 = "Login Data" nocase ascii wide
         $s2 = "Local State" nocase ascii wide
-        $s3 = "leveldb" nocase ascii wide
+        $s3 = "Local Storage\\leveldb" nocase ascii wide
         $s4 = "dQw4w9WgXcQ:" ascii wide
         $s5 = "cookies.sqlite" nocase ascii wide
         $s6 = "wallet.dat" nocase ascii wide
@@ -47,16 +47,16 @@ rule Vigil_Telegram_Bot_Exfiltration
         classification = "malicious"
         harm_category = "telegram_exfil"
     strings:
-        $tg = "api.telegram.org/bot" nocase ascii wide
+        $api = "api.telegram.org/bot" nocase ascii wide
         $m1 = "sendDocument" nocase ascii wide
         $m2 = "sendMessage" nocase ascii wide
         $t1 = "Login Data" nocase ascii wide
         $t2 = "Local State" nocase ascii wide
-        $t3 = "leveldb" nocase ascii wide
-        $t4 = "wallet" nocase ascii wide
-        $t5 = "cookies" nocase ascii wide
+        $t3 = "Local Storage\\leveldb" nocase ascii wide
+        $t4 = "wallet.dat" nocase ascii wide
+        $t5 = "dQw4w9WgXcQ:" ascii wide
     condition:
-        $tg and ($m1 or $m2) and any of ($t*)
+        $api and ($m1 or $m2) and any of ($t*)
 }
 
 rule Vigil_Browser_Credential_Stealer
@@ -76,8 +76,12 @@ rule Vigil_Browser_Credential_Stealer
         $d3 = "cookies.sqlite" nocase ascii wide
         $d4 = "logins.json" nocase ascii wide
         $dpapi = "CryptUnprotectData" ascii wide
+        $k1 = "encrypted_key" nocase ascii wide
+        $k2 = "password_value" nocase ascii wide
+        $k3 = "encrypted_value" nocase ascii wide
+        $k4 = "PK11SDR_Decrypt" nocase ascii wide
     condition:
-        any of ($b*) and any of ($d*) and $dpapi
+        any of ($b*) and any of ($d1, $d4) and $dpapi and any of ($k*)
 }
 
 rule Vigil_Crypto_Clipboard_Clipper
@@ -89,14 +93,16 @@ rule Vigil_Crypto_Clipboard_Clipper
     strings:
         $c1 = "GetClipboardData" ascii wide
         $c2 = "SetClipboardData" ascii wide
-        $c3 = "OpenClipboard" ascii wide
+        $c3 = "AddClipboardFormatListener" ascii wide
+        $c4 = "SetClipboardViewer" ascii wide
+        $c5 = "GetClipboardSequenceNumber" ascii wide
         $w1 = "bc1q" ascii wide
-        $w2 = "wallet" nocase ascii wide
-        $w3 = "monero" nocase ascii wide
-        $w4 = "ethereum" nocase ascii wide
-        $w5 = "bitcoin" nocase ascii wide
+        $w2 = "clipper" nocase ascii wide fullword
+        $w3 = "monero" nocase ascii wide fullword
+        $w4 = "ethereum" nocase ascii wide fullword
+        $w5 = "bitcoin" nocase ascii wide fullword
     condition:
-        $c1 and $c2 and ($c3 or any of ($w*)) and any of ($w*)
+        $c1 and $c2 and any of ($c3, $c4, $c5) and 2 of ($w*)
 }
 
 rule Vigil_Crypto_Miner_Payload
@@ -148,8 +154,14 @@ rule Vigil_Stealer_Family_Markers
         $f5 = "RedLineStealer" nocase ascii wide
         $f6 = "RaccoonStealer" nocase ascii wide
         $f7 = "VidarStealer" nocase ascii wide
-        $f8 = "Stealc" nocase ascii wide
-        $f9 = "XWorm" nocase ascii wide
+        $f8 = "Stealc" nocase ascii wide fullword
+        $f9 = "XWorm" nocase ascii wide fullword
+        $c1 = "Login Data" nocase ascii wide
+        $c2 = "Local Storage\\leveldb" nocase ascii wide
+        $c3 = "vssadmin delete shadows" nocase ascii wide
+        $c4 = "Add-MpPreference -ExclusionPath" nocase ascii wide
+        $c5 = "Set-MpPreference -DisableRealtimeMonitoring" nocase ascii wide
+        $c6 = "wallet.dat" nocase ascii wide
     condition:
-        any of them
+        any of ($f*) and any of ($c*)
 }

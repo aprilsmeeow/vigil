@@ -1,0 +1,216 @@
+[\w-]{24}\.[\w-]{6}
+[\w-]{24,26}\.[\w-]{6}
+mfa\.[\w-]{84}
+[\w-]{24}\.[\w-]{6}\.[\w-]{25,110}
+cryptunprotectdata
+protecteddata]::unprotect
+win32_cryptunprotect
+(bc1||[13])[a-za-hj-np-z0-9]
+[13][a-km-za-hj-np-z1-9]{25,34}
+0x[a-fa-f0-9]{40}
+4[0-9ab][1-9a-hj-np-km-z]{93}
+openprocess
+writeprocessmemory
+ntwritevirtualmemory
+readprocessmemory
+ntreadvirtualmemory
+virtualallocex
+ntallocatevirtualmemory
+createremotethread
+ntcreatethreadex
+rtlcreateuserthread
+~cs2.exe
+~csgo.exe
+valorant-win64-shipping.exe
+escapefromtarkov.exe
+~aces.exe
+fortniteclient-win64-shipping.exe
+~r5apex.exe
+rainbowsix.exe
+easyanticheat
+battleye
+~vgk.sys
+bedaisy.sys
+manualmap
+manual_map
+manual mapper
+kdmapper
+iqvw64e.sys
+dll injector
+inject_dll
+cheat loader
+aimbot
+wallhack
+esp_overlay
+triggerbot
+hw_spoofer
+hwid spoofer
+anticheat bypass
+anti-cheat bypass
+discord.com/api/webhooks/
+discordapp.com/api/webhooks/
+canary.discord.com/api/webhooks
+ptb.discord.com/api/webhooks
+discord.com/api/v9/webhooks/
+discord.com/api/v10/webhooks/
+api.telegram.org/bot
+pastebin.com/api/api_post
+api.gofile.io/uploadfile
+store1.gofile.io/uploadfile
+gofile.io/uploadfile
+transfer.sh/
+hastebin.com/documents
+api.anonfiles.com/upload
+discord\local storage\leveldb
+discord/local storage/leveldb
+discordcanary\local storage\leveldb
+discordptb\local storage\leveldb
+lightcord\local storage\leveldb
+discordcanary/local storage/leveldb
+discordptb/local storage/leveldb
+local storage\leveldb
+local storage/leveldb
+dqw4w9wgxcq:
+discord.com/api/v9/users/@me
+discordapp.com/api/v9/users/@me
+discord.com/api/v10/users/@me
+discord.com/api/v8/users/@me
+discordapp.com/api/v6/users/@me
+chrome\user data
+edge\user data
+bravesoftware\brave-browser
+opera software\opera stable
+opera software\opera gx stable
+firefox\profiles
+yandexbrowser\user data
+vivaldi\user data
+chrome/user data
+edge/user data
+login data
+logins.json
+key4.db
+local state
+web data
+cookies.sqlite
+\network\cookies
+select origin_url, username_value, password_value
+select action_url, username_value, password_value
+password_value from logins
+encrypted_value from cookies
+select host_key, name, value, creation_utc
+wallet.dat
+exodus.wallet
+electrum\wallets
+nkbihfbeogaeaoehlefnkodbefgpgknn
+bfnaelmomeimhlpmgjnjophhpkkoljpa
+ethereum\keystore
+atomic\local storage
+telegram desktop\tdata
+add-mppreference -exclusionpath
+add-mppreference -exclusionprocess
+set-mppreference -disablerealtimemonitoring
+set-mppreference -disableioavprotection
+vssadmin delete shadows
+vssadmin.exe delete shadows
+wbadmin delete catalog
+recoveryenabled no
+wmic shadowcopy delete
+bootstatuspolicy ignoreallfailures
+your files have been encrypted
+all your files are encrypted
+readme_decrypt
+how_to_decrypt
+how to decrypt files
+files are encrypted with
+currentversion\run
+schtasks /create
+schtasks.exe /create
+__eventfilter
+start menu\programs\startup
+~asyncrat
+~quasarrat
+~remcosrat
+~njrat
+~dcrat
+~lummac2
+~redlinestealer
+~raccoonstealer
+~vidarstealer
+~stealc
+~xworm
+~warzonerat
+~nanocore
+setwindowshookex
+getasynckeystate
+getkeyboardstate
+callnexthookex
+~keylogger
+~keylog
+keylog.txt
+keystrokes.log
+~keylogs
+smtpclient
+ftpwebrequest
+uploadvalues
+uploadstring
+httpsendrequest
+internetwritefile
+stratum+tcp://
+stratum+ssl://
+stratum+tls://
+stratum2+tcp://
+~xmrig
+~randomx
+~cryptonight
+pool.supportxmr.com
+~minexmr
+nicehash.com
+donate.v2.xmrig.com
+--donate-level
+xmrpool.eu
+moneroocean.stream
+c3pool.com
+herominers.com
+getclipboarddata
+setclipboarddata
+addclipboardformatlistener
+setclipboardviewer
+getclipboardsequencenumber
+~bitcoin
+~ethereum
+~monero
+~litecoin
+~dogecoin
+~trc20
+~btcclipper
+~coin_clipper
+~cryptoclipper
+~crypto_clipper
+sekurlsa::
+lsadump::
+mimikatz
+gentilkiwi
+privilege::debug
+comsvcs.dll
+minidump
+lsass
+powershell
+pwsh
+-encodedcommand
+ -enc 
+-windowstyle hidden
+-w hidden
+-nop -w h
+downloadstring
+downloadfile
+downloaddata
+invoke-expression
+iex(
+iex (
+iex $
+| iex
+.invokescript(
+net.webclient
+net.sockets.tcpclient
+getstream()
+iex $data

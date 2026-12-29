@@ -1,3 +1,4 @@
+import { Pager, usePaged, orEmpty } from "./Pager";
 import { useState } from "react";
 import { Skeleton } from "./Skeleton";
 import {
@@ -98,6 +99,7 @@ export function DetectionHistoryCard({ detection }: DetectionHistoryCardProps) {
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [data, setData] = useState<DetectionHistory | null>(null);
+  const entryPage = usePaged(orEmpty(data?.entries), 25);
   const [error, setError] = useState<string | null>(null);
 
   const load = async (force = false) => {
@@ -226,7 +228,7 @@ export function DetectionHistoryCard({ detection }: DetectionHistoryCardProps) {
                   </div>
                 ) : (
                   <div className="forensic-timeline">
-                    {data.entries.map((ev, idx) => {
+                    {entryPage.items.map((ev, idx) => {
                       const conf = confidenceBadge(ev.confidence);
                       return (
                         <div key={idx} className="forensic-row">
@@ -243,6 +245,7 @@ export function DetectionHistoryCard({ detection }: DetectionHistoryCardProps) {
                         </div>
                       );
                     })}
+                    <Pager paged={entryPage} />
                   </div>
                 )}
               </div>
