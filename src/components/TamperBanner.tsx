@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ShieldAlert, AlertTriangle, X } from "lucide-react";
+import { ShieldAlert, AlertTriangle, Info, X } from "lucide-react";
 import type { StartupIntegrityStatus } from "../types";
 
 interface TamperBannerProps {
@@ -12,14 +12,30 @@ export function TamperBanner({ status }: TamperBannerProps) {
 
   const hasTamper = !status.integrity_ok && status.tamper_findings.length > 0;
   const hasShutdown = status.unexpected_shutdown;
-  const hasDefender = Boolean(status.defender?.disabled_warning);
+  const hasDefenderDisabled = Boolean(status.defender?.disabled_warning);
+  const hasNoDefender = Boolean(
+    status.defender && !status.defender.available && status.defender.not_installed_note
+  );
 
-  if (!hasTamper && !hasShutdown && !hasDefender) return null;
+  if (!hasTamper && !hasShutdown && !hasDefenderDisabled && !hasNoDefender) return null;
+
+  const isOnlyInfo = !hasTamper && !hasShutdown && !hasDefenderDisabled && hasNoDefender;
+  const bannerCls = hasTamper
+    ? "tamper-banner tamper-banner-critical"
+    : isOnlyInfo
+      ? "tamper-banner tamper-banner-info"
+      : "tamper-banner";
 
   return (
-    <div className={hasTamper ? "tamper-banner tamper-banner-critical" : "tamper-banner"}>
+    <div className={bannerCls}>
       <div className="tamper-banner-icon">
-        {hasTamper ? <ShieldAlert size={18} /> : <AlertTriangle size={18} />}
+        {hasTamper ? (
+          <ShieldAlert size={18} />
+        ) : isOnlyInfo ? (
+          <Info size={18} />
+        ) : (
+          <AlertTriangle size={18} />
+        )}
       </div>
       <div className="tamper-banner-body">
         {hasTamper && (
@@ -37,9 +53,14 @@ export function TamperBanner({ status }: TamperBannerProps) {
               "Vigil was closed unexpectedly last time — something may have killed it."}
           </div>
         )}
-        {hasDefender && (
+        {hasDefenderDisabled && (
           <div className="tamper-line">
             <strong>Windows Security note:</strong> {status.defender.disabled_warning}
+          </div>
+        )}
+        {hasNoDefender && (
+          <div className="tamper-line">
+            <strong>No real-time antivirus detected:</strong> {status.defender.not_installed_note}
           </div>
         )}
       </div>
@@ -47,7 +68,7 @@ export function TamperBanner({ status }: TamperBannerProps) {
         type="button"
         className="btn-icon tamper-dismiss"
         onClick={() => setDismissed(true)}
-        aria-label="Dismiss alert"
+        aria-label="Dismiss note"
         title="Dismiss"
       >
         <X size={15} />

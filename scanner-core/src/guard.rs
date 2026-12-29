@@ -16,7 +16,7 @@ use crate::models::{
     AllowlistEntry, AppSettings, AuthenticodeInfo, BehaviorEvent, BehaviorResponseAction,
     BehaviorViolationInfo, ClassificationDetail, ClassificationKind, Detection,
     ObservedResourceAccess, PrivateDataCategory, ResourceAccessReport, ResourceCapability,
-    SeverityLevel, SignatureStatus, ToastRecord, WatchActivityEntry,
+    SeverityLevel, SignatureStatus, ThreatVerdict, ToastRecord, WatchActivityEntry,
 };
 use crate::quarantine::{sha256_hex, QuarantineVault};
 use crate::rules::BehaviorTag;
@@ -1068,6 +1068,9 @@ pub fn process_guard_events(
                 quarantine_id: quarantine_id.clone(),
             }),
             lineage: None,
+            verdict: ThreatVerdict::Harmful,
+            verdict_label: "Harmful (Sentry guard violation)".to_string(),
+            harm_reasons: vec![],
         };
         // Family Tree link where available (runtime spawn/drop edges, copies, embedded payloads)
         {

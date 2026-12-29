@@ -1,32 +1,51 @@
 //! Built-in YARA rule engine (pure Rust, zero C dependencies).
+//! Loads Vigil's bundled GPL-3.0-compatible community YARA rules (curated from YARA-Forge Core)
+//! plus Vigil's first-party cheat-harm YARA rules, alongside any user-configured rule folders.
+//!
 //! Supported subset:
-//! - Rule syntax: 'rule <Name> { meta: ... strings: ... condition: ... }'
+//! - Rule syntax: 'rule <Name> [: TAG ...] { meta: ... strings: ... condition: ... }'
 //! - Strings:
-//!   - Text: '$a = "text" nocase wide ascii'
+//!   - Text: '$a = "text" nocase wide ascii fullword'
 //!   - Hex bytes with wildcards: '$b = { 4D 5A ?? 00 }'
 //!   - Regex: '$c = /pattern/i'
 //! - Conditions:
 //!   - 'any of them', 'all of them', 'N of them'
+//!   - 'any of ($prefix*)', 'all of ($prefix*)', 'N of ($prefix*)', 'N of ($a, $b, ...)'
 //!   - String identifiers ('$a'), boolean 'and', 'or', 'not', parentheses
 //!   - 'filesize < N [KB|MB]', 'filesize > N [KB|MB]'
 //!   - 'uint16(offset) == 0x5A4D', 'uint32(offset) == 0x...'
 
 use crate::models::{YaraLoadError, YaraRuleSummary, YaraStatusReport};
 use regex::Regex;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use walkdir::WalkDir;
 
-pub const YARA_SUPPORTED_SUBSET: &str = "Built-in YARA engine: text strings (nocase/wide/ascii), hex patterns with ?? wildcards, regex /.../i, conditions: any of them, all of them, N of them, $id, and/or/not, parentheses, filesize (< / > KB/MB), uint16(off) == 0x..., uint32(off) == 0x...";
+pub const YARA_SUPPORTED_SUBSET: &str = "Built-in YARA engine: text strings (nocase/wide/ascii/fullword), hex patterns with ?? wildcards, regex /.../i, conditions: any/all/N of them or ($prefix*), $id, and/or/not, parentheses, filesize (< / > KB/MB), uint16/uint32(off) == 0x...";
+
+const BUNDLED_CHEAT_HARM_YAR_GZ: &[u8] = include_bytes!("../data/vigil_cheat_harm.yar.gz");
+const BUNDLED_COMMUNITY_YAR_GZ: &[u8] = include_bytes!("../data/community_rules.yar.gz");
+
+fn gunzip_to_string(gz_bytes: &[u8]) -> String {
+    use std::io::Read;
+    let mut decoder = flate2::read::GzDecoder::new(gz_bytes);
+    let mut out = String::new();
+    let _ = decoder.read_to_string(&mut out);
+    out
+}
 
 #[derive(Debug, Clone)]
 enum YaraPattern {
     Text {
         raw: String,
+        raw_lower: Vec<u8>,
+        wide_exact: Vec<u8>,
         nocase: bool,
         ascii: bool,
         wide: bool,
+        fullword: bool,
     },
     Hex(Vec<Option<u8>>),
     Regex(Regex),
@@ -38,6 +57,11 @@ pub struct YaraRule {
     pub file_path: String,
     pub description: Option<String>,
     pub classification_hint: Option<String>,
+    pub harm_category: Option<String>,
+    pub is_bundled: bool,
+    requires_mz_header: bool,
+    max_filesize: Option<u64>,
+    has_regex: bool,
     strings: Vec<(String, YaraPattern)>,
     condition: String,
 }
@@ -47,6 +71,7 @@ pub struct YaraMatch {
     pub rule_name: String,
     pub description: Option<String>,
     pub classification_hint: Option<String>,
+    pub harm_category: Option<String>,
     pub matched_strings: Vec<String>,
 }
 
@@ -55,20 +80,60 @@ pub struct YaraEngine {
     pub rules: Vec<YaraRule>,
     pub errors: Vec<YaraLoadError>,
     pub folders: Vec<String>,
+    pub bundled_rule_count: usize,
+    pub user_rule_count: usize,
+    pub skipped_bundled_count: usize,
 }
 
 impl YaraEngine {
+    /// Load ONLY user folders (preserves backwards compatibility for folder-specific tests).
     pub fn load_from_folders(folders: &[String]) -> Self {
         let mut engine = YaraEngine {
             rules: Vec::new(),
             errors: Vec::new(),
             folders: folders.to_vec(),
+            bundled_rule_count: 0,
+            user_rule_count: 0,
+            skipped_bundled_count: 0,
+        };
+        engine.append_user_folders(folders);
+        engine
+    }
+
+    /// Load Vigil's bundled cheat-harm + GPL-3.0-compatible community YARA rules PLUS user folders.
+    pub fn load_with_bundled(folders: &[String]) -> Self {
+        let mut engine = YaraEngine {
+            rules: Vec::new(),
+            errors: Vec::new(),
+            folders: folders.to_vec(),
+            bundled_rule_count: 0,
+            user_rule_count: 0,
+            skipped_bundled_count: 0,
         };
 
+        let cheat_src = gunzip_to_string(BUNDLED_CHEAT_HARM_YAR_GZ);
+        let (mut cheat_rules, cheat_skipped) =
+            parse_yara_source_tolerant(&cheat_src, "bundled:vigil_cheat_harm.yar", true);
+        engine.bundled_rule_count += cheat_rules.len();
+        engine.skipped_bundled_count += cheat_skipped;
+        engine.rules.append(&mut cheat_rules);
+
+        let comm_src = gunzip_to_string(BUNDLED_COMMUNITY_YAR_GZ);
+        let (mut comm_rules, comm_skipped) =
+            parse_yara_source_tolerant(&comm_src, "bundled:community_rules.yar", true);
+        engine.bundled_rule_count += comm_rules.len();
+        engine.skipped_bundled_count += comm_skipped;
+        engine.rules.append(&mut comm_rules);
+
+        engine.append_user_folders(folders);
+        engine
+    }
+
+    fn append_user_folders(&mut self, folders: &[String]) {
         for folder in folders {
             let root = PathBuf::from(folder);
             if !root.exists() {
-                engine.errors.push(YaraLoadError {
+                self.errors.push(YaraLoadError {
                     file_path: folder.clone(),
                     error: "Rule folder does not exist".to_string(),
                 });
@@ -89,45 +154,73 @@ impl YaraEngine {
                 let path_str = entry.path().to_string_lossy().to_string();
                 match fs::read_to_string(entry.path()) {
                     Ok(content) => match parse_yara_source(&content, &path_str) {
-                        Ok(mut parsed) => engine.rules.append(&mut parsed),
-                        Err(e) => engine.errors.push(YaraLoadError {
+                        Ok(mut parsed) => {
+                            self.user_rule_count += parsed.len();
+                            self.rules.append(&mut parsed);
+                        }
+                        Err(e) => self.errors.push(YaraLoadError {
                             file_path: path_str,
                             error: e,
                         }),
                     },
-                    Err(e) => engine.errors.push(YaraLoadError {
+                    Err(e) => self.errors.push(YaraLoadError {
                         file_path: path_str,
                         error: format!("Failed to read file: {}", e),
                     }),
                 }
             }
         }
-        engine
     }
 
     pub fn status_report(&self) -> YaraStatusReport {
-        YaraStatusReport {
-            folders: self.folders.clone(),
-            loaded_rules: self
-                .rules
-                .iter()
-                .map(|r| YaraRuleSummary {
+        let mut summaries = Vec::new();
+        let mut bundled_shown = 0usize;
+        for r in &self.rules {
+            if !r.is_bundled || bundled_shown < 50 {
+                if r.is_bundled {
+                    bundled_shown += 1;
+                }
+                summaries.push(YaraRuleSummary {
                     name: r.name.clone(),
                     file_path: r.file_path.clone(),
                     description: r.description.clone(),
                     classification_hint: r.classification_hint.clone(),
                     string_count: r.strings.len(),
-                })
-                .collect(),
+                });
+            }
+        }
+
+        YaraStatusReport {
+            folders: self.folders.clone(),
+            loaded_rules: summaries,
             errors: self.errors.clone(),
             supported_subset: YARA_SUPPORTED_SUBSET.to_string(),
+            bundled_rule_count: self.bundled_rule_count,
+            user_rule_count: self.user_rule_count,
+            skipped_bundled_count: self.skipped_bundled_count,
         }
     }
 
     pub fn scan_bytes(&self, data: &[u8]) -> Vec<YaraMatch> {
         let mut hits = Vec::new();
+        let is_mz = data.len() >= 2 && data[0] == b'M' && data[1] == b'Z';
+        let file_len = data.len() as u64;
+        let mut text_lossy_cache: Option<Cow<'_, str>> = None;
+
         for rule in &self.rules {
-            if let Some(m) = rule.evaluate(data) {
+            if rule.requires_mz_header && !is_mz {
+                continue;
+            }
+            if let Some(max_sz) = rule.max_filesize {
+                if file_len >= max_sz {
+                    continue;
+                }
+            }
+            if rule.has_regex && text_lossy_cache.is_none() {
+                text_lossy_cache = Some(String::from_utf8_lossy(data));
+            }
+            let lossy_ref = text_lossy_cache.as_deref();
+            if let Some(m) = rule.evaluate(data, lossy_ref) {
                 hits.push(m);
             }
         }
@@ -176,7 +269,7 @@ pub fn parse_yara_source(src: &str, file_path: &str) -> Result<Vec<YaraRule>, St
     for cap in rule_re.captures_iter(&clean) {
         let name = cap[1].to_string();
         let body = &cap[2];
-        let rule = parse_single_rule(&name, body, file_path)?;
+        let rule = parse_single_rule(&name, body, file_path, false)?;
         rules.push(rule);
     }
 
@@ -186,7 +279,57 @@ pub fn parse_yara_source(src: &str, file_path: &str) -> Result<Vec<YaraRule>, St
     Ok(rules)
 }
 
-fn parse_single_rule(name: &str, body: &str, file_path: &str) -> Result<YaraRule, String> {
+pub fn parse_yara_source_tolerant(
+    src: &str,
+    file_path: &str,
+    is_bundled: bool,
+) -> (Vec<YaraRule>, usize) {
+    let clean = strip_comments(src);
+    let rule_re = match Regex::new(r"(?s)rule\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?::[^{]*)?\{(.*?)\n\s*\}") {
+        Ok(r) => r,
+        Err(_) => return (Vec::new(), 0),
+    };
+
+    let mut rules = Vec::new();
+    let mut skipped = 0usize;
+    for cap in rule_re.captures_iter(&clean) {
+        let name = cap[1].to_string();
+        let body = &cap[2];
+        match parse_single_rule(&name, body, file_path, is_bundled) {
+            Ok(rule) => rules.push(rule),
+            Err(_) => skipped += 1,
+        }
+    }
+    (rules, skipped)
+}
+
+fn detect_fast_preconditions(cond: &str) -> (bool, Option<u64>) {
+    let low = cond.to_ascii_lowercase();
+    let has_top_or = split_top_level_kw(&low, "or").is_some();
+    if has_top_or {
+        return (false, None);
+    }
+    let requires_mz = low.contains("uint16(0) == 0x5a4d") || low.contains("uint16(0)==0x5a4d");
+    let mut max_sz: Option<u64> = None;
+    if let Some(pos) = low.find("filesize <") {
+        let rest = low[pos + 10..].trim();
+        let tok = rest
+            .split(|c: char| c.is_whitespace() || c == ')' || c == '&')
+            .next()
+            .unwrap_or("");
+        if let Some(v) = parse_size_bytes(tok) {
+            max_sz = Some(v);
+        }
+    }
+    (requires_mz, max_sz)
+}
+
+fn parse_single_rule(
+    name: &str,
+    body: &str,
+    file_path: &str,
+    is_bundled: bool,
+) -> Result<YaraRule, String> {
     let mut section = "";
     let mut meta_lines = Vec::new();
     let mut string_lines = Vec::new();
@@ -221,6 +364,7 @@ fn parse_single_rule(name: &str, body: &str, file_path: &str) -> Result<YaraRule
 
     let mut description = None;
     let mut classification_hint = None;
+    let mut harm_category = None;
     let meta_re = Regex::new(r#"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*"([^"]*)""#).unwrap();
     for line in &meta_lines {
         if let Some(c) = meta_re.captures(line) {
@@ -230,24 +374,38 @@ fn parse_single_rule(name: &str, body: &str, file_path: &str) -> Result<YaraRule
                 description = Some(v);
             } else if k == "classification" || k == "category" {
                 classification_hint = Some(v);
+            } else if k == "harm_category" {
+                harm_category = Some(v);
             }
         }
     }
 
     let mut strings = Vec::new();
+    let mut has_regex = false;
     for line in &string_lines {
         if let Some((id, pat)) = parse_string_def(line)? {
+            if matches!(pat, YaraPattern::Regex(_)) {
+                has_regex = true;
+            }
             strings.push((id, pat));
         }
     }
+
+    let condition = cond_lines.join(" ");
+    let (requires_mz_header, max_filesize) = detect_fast_preconditions(&condition);
 
     Ok(YaraRule {
         name: name.to_string(),
         file_path: file_path.to_string(),
         description,
         classification_hint,
+        harm_category,
+        is_bundled,
+        requires_mz_header,
+        max_filesize,
+        has_regex,
         strings,
-        condition: cond_lines.join(" "),
+        condition,
     })
 }
 
@@ -283,13 +441,19 @@ fn parse_string_def(line: &str) -> Result<Option<(String, YaraPattern)>, String>
         let nocase = mods.contains("nocase");
         let wide = mods.contains("wide");
         let ascii = mods.contains("ascii") || !wide;
+        let fullword = mods.contains("fullword");
+        let raw_lower: Vec<u8> = raw.bytes().map(|b| b.to_ascii_lowercase()).collect();
+        let wide_exact: Vec<u8> = raw.bytes().flat_map(|b| [b, 0u8]).collect();
         return Ok(Some((
             id,
             YaraPattern::Text {
                 raw,
+                raw_lower,
+                wide_exact,
                 nocase,
                 ascii,
                 wide,
+                fullword,
             },
         )));
     }
@@ -332,39 +496,40 @@ fn parse_string_def(line: &str) -> Result<Option<(String, YaraPattern)>, String>
 }
 
 impl YaraRule {
-    fn evaluate(&self, data: &[u8]) -> Option<YaraMatch> {
-        let text_lossy = String::from_utf8_lossy(data);
-        let mut matches_map: HashMap<String, bool> = HashMap::new();
+    fn evaluate(&self, data: &[u8], text_lossy: Option<&str>) -> Option<YaraMatch> {
+        let mut matches_map: HashMap<String, bool> = HashMap::with_capacity(self.strings.len());
         let mut matched_names = Vec::new();
 
         for (id, pat) in &self.strings {
             let matched = match pat {
                 YaraPattern::Text {
                     raw,
+                    raw_lower,
+                    wide_exact,
                     nocase,
                     ascii,
                     wide,
+                    fullword,
                 } => {
                     let mut hit = false;
                     if *ascii {
                         hit = if *nocase {
-                            contains_ascii_nocase(data, raw.as_bytes())
+                            contains_ascii_nocase(data, raw_lower, *fullword)
                         } else {
-                            contains_bytes(data, raw.as_bytes())
+                            contains_bytes_fw(data, raw.as_bytes(), *fullword)
                         };
                     }
                     if !hit && *wide {
-                        let wide_bytes: Vec<u8> = raw.bytes().flat_map(|b| [b, 0u8]).collect();
                         hit = if *nocase {
-                            contains_wide_nocase(data, raw.as_bytes())
+                            contains_wide_nocase(data, raw_lower)
                         } else {
-                            contains_bytes(data, &wide_bytes)
+                            contains_bytes_fw(data, wide_exact, false)
                         };
                     }
                     hit
                 }
                 YaraPattern::Hex(seq) => contains_hex_pattern(data, seq),
-                YaraPattern::Regex(re) => re.is_match(&text_lossy),
+                YaraPattern::Regex(re) => text_lossy.map(|t| re.is_match(t)).unwrap_or(false),
             };
             matches_map.insert(id.clone(), matched);
             if matched {
@@ -377,6 +542,7 @@ impl YaraRule {
                 rule_name: self.name.clone(),
                 description: self.description.clone(),
                 classification_hint: self.classification_hint.clone(),
+                harm_category: self.harm_category.clone(),
                 matched_strings: matched_names,
             })
         } else {
@@ -385,47 +551,160 @@ impl YaraRule {
     }
 }
 
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return false;
-    }
-    haystack.windows(needle.len()).any(|w| w == needle)
+#[inline]
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
 }
 
-fn contains_ascii_nocase(haystack: &[u8], needle: &[u8]) -> bool {
-    if needle.is_empty() || needle.len() > haystack.len() {
+fn contains_bytes_fw(haystack: &[u8], needle: &[u8], fullword: bool) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 || nlen > haystack.len() {
         return false;
     }
-    haystack
-        .windows(needle.len())
-        .any(|w| w.iter().zip(needle.iter()).all(|(a, b)| a.eq_ignore_ascii_case(b)))
+    let first = needle[0];
+    let last_idx = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= last_idx {
+        if haystack[i] == first && &haystack[i..i + nlen] == needle {
+            if !fullword {
+                return true;
+            }
+            let left_ok = i == 0 || !is_word_byte(haystack[i - 1]);
+            let right_ok = i + nlen == haystack.len() || !is_word_byte(haystack[i + nlen]);
+            if left_ok && right_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
-fn contains_wide_nocase(haystack: &[u8], ascii_needle: &[u8]) -> bool {
-    let wlen = ascii_needle.len() * 2;
+fn contains_ascii_nocase(haystack: &[u8], needle_lower: &[u8], fullword: bool) -> bool {
+    let nlen = needle_lower.len();
+    if nlen == 0 || nlen > haystack.len() {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last_idx = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= last_idx {
+        let b = haystack[i];
+        if b == first_lo || b == first_hi {
+            if haystack[i..i + nlen]
+                .iter()
+                .zip(needle_lower.iter())
+                .all(|(a, &nl)| a.to_ascii_lowercase() == nl)
+            {
+                if !fullword {
+                    return true;
+                }
+                let left_ok = i == 0 || !is_word_byte(haystack[i - 1]);
+                let right_ok = i + nlen == haystack.len() || !is_word_byte(haystack[i + nlen]);
+                if left_ok && right_ok {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_wide_nocase(haystack: &[u8], needle_lower: &[u8]) -> bool {
+    let wlen = needle_lower.len() * 2;
     if wlen == 0 || wlen > haystack.len() {
         return false;
     }
-    haystack.windows(wlen).any(|w| {
-        ascii_needle
-            .iter()
-            .enumerate()
-            .all(|(idx, &b)| w[idx * 2].eq_ignore_ascii_case(&b) && w[idx * 2 + 1] == 0)
-    })
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last_idx = haystack.len() - wlen;
+    let mut i = 0;
+    while i <= last_idx {
+        let b = haystack[i];
+        if (b == first_lo || b == first_hi) && haystack[i + 1] == 0 {
+            let w = &haystack[i..i + wlen];
+            if needle_lower
+                .iter()
+                .enumerate()
+                .all(|(idx, &nl)| w[idx * 2].to_ascii_lowercase() == nl && w[idx * 2 + 1] == 0)
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn contains_hex_pattern(haystack: &[u8], pattern: &[Option<u8>]) -> bool {
-    if pattern.is_empty() || pattern.len() > haystack.len() {
+    let plen = pattern.len();
+    if plen == 0 || plen > haystack.len() {
         return false;
     }
-    haystack.windows(pattern.len()).any(|w| {
-        w.iter()
-            .zip(pattern.iter())
-            .all(|(&b, p)| match p {
-                Some(expected) => b == *expected,
-                None => true,
-            })
-    })
+    let anchor = pattern.iter().enumerate().find_map(|(idx, b)| b.map(|v| (idx, v)));
+    let last_idx = haystack.len() - plen;
+    let mut i = 0;
+    while i <= last_idx {
+        if let Some((a_idx, a_val)) = anchor {
+            if haystack[i + a_idx] != a_val {
+                i += 1;
+                continue;
+            }
+        }
+        let w = &haystack[i..i + plen];
+        if w.iter().zip(pattern.iter()).all(|(&b, p)| match p {
+            Some(expected) => b == *expected,
+            None => true,
+        }) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn eval_quantifier_set(
+    quant_str: &str,
+    set_inner: &str,
+    matches: &HashMap<String, bool>,
+) -> bool {
+    let mut matched = 0usize;
+    let mut total = 0usize;
+
+    for raw_item in set_inner.split(',') {
+        let item = raw_item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if let Some(prefix) = item.strip_suffix('*') {
+            for (k, &v) in matches {
+                if k.starts_with(prefix) {
+                    total += 1;
+                    if v {
+                        matched += 1;
+                    }
+                }
+            }
+        } else if item.starts_with('$') {
+            total += 1;
+            if *matches.get(item).unwrap_or(&false) {
+                matched += 1;
+            }
+        }
+    }
+
+    let q = quant_str.trim().to_ascii_lowercase();
+    if q == "any" {
+        matched > 0
+    } else if q == "all" {
+        total > 0 && matched == total
+    } else if let Ok(n) = q.parse::<usize>() {
+        matched >= n
+    } else {
+        false
+    }
 }
 
 fn eval_condition(expr: &str, data: &[u8], matches: &HashMap<String, bool>) -> bool {
@@ -463,6 +742,14 @@ fn eval_condition(expr: &str, data: &[u8], matches: &HashMap<String, bool>) -> b
     if let Some(prefix) = low.strip_suffix(" of them") {
         if let Ok(n) = prefix.trim().parse::<usize>() {
             return matched_count >= n;
+        }
+    }
+
+    if let Some(of_pos) = low.find(" of (") {
+        if s.ends_with(')') {
+            let quant_part = &s[..of_pos];
+            let inner = &s[of_pos + 5..s.len() - 1];
+            return eval_quantifier_set(quant_part, inner, matches);
         }
     }
 
@@ -519,7 +806,7 @@ fn eval_condition(expr: &str, data: &[u8], matches: &HashMap<String, bool>) -> b
 
 fn is_balanced_outer_parens(s: &str) -> bool {
     let mut depth = 0i32;
-    for (i, ch) in s.char_indices() {
+    for (i, ch) in s.chars().enumerate() {
         if ch == '(' {
             depth += 1;
         } else if ch == ')' {
@@ -584,4 +871,26 @@ pub fn validate_yara_file(path: &Path) -> Result<usize, String> {
     let content = fs::read_to_string(path).map_err(|e| e.to_string())?;
     let rules = parse_yara_source(&content, &path.to_string_lossy())?;
     Ok(rules.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_community_and_cheat_harm_rules_load_cleanly() {
+        let engine = YaraEngine::load_with_bundled(&[]);
+        assert!(
+            engine.bundled_rule_count >= 500,
+            "Expected >= 500 bundled YARA rules, got {} (skipped {})",
+            engine.bundled_rule_count,
+            engine.skipped_bundled_count
+        );
+        assert_eq!(engine.skipped_bundled_count, 0, "Bundled rules should all parse cleanly");
+
+        let stealer_payload = b"MZ\x90\x00 discord\\Local Storage\\leveldb dQw4w9WgXcQ: https://discord.com/api/webhooks/123456/abcdef Login Data";
+        let hits = engine.scan_bytes(stealer_payload);
+        assert!(hits.iter().any(|h| h.rule_name == "Vigil_Discord_Token_Stealer"));
+        assert!(hits.iter().any(|h| h.rule_name == "Vigil_Discord_Webhook_Exfiltration"));
+    }
 }

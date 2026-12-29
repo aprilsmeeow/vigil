@@ -2569,3 +2569,143 @@ input[type="checkbox"]:focus-visible {
   font-size: 12px;
   color: var(--text-secondary);
 }
+
+
+/* ===== Vigil v1.2 — Cheat-Aware Verdicts, Harm Reasons, Allow & Watch, No-Defender ===== */
+.verdict-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  transition: transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+.verdict-clean_cheat {
+  background: rgba(34, 211, 238, 0.14);
+  color: #67e8f9;
+  border: 1px solid rgba(34, 211, 238, 0.32);
+}
+.verdict-informational {
+  background: rgba(148, 163, 184, 0.14);
+  color: #cbd5e1;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+}
+.verdict-suspicious {
+  background: rgba(245, 158, 11, 0.15);
+  color: #fcd34d;
+  border: 1px solid rgba(245, 158, 11, 0.34);
+}
+.verdict-harmful {
+  background: rgba(244, 63, 94, 0.16);
+  color: #fda4af;
+  border: 1px solid rgba(244, 63, 94, 0.38);
+}
+
+.threat-card-clean-cheat {
+  border-color: rgba(34, 211, 238, 0.26);
+  background: linear-gradient(180deg, rgba(14, 116, 144, 0.08) 0%, var(--bg-card) 48%);
+}
+.threat-card-info {
+  border-color: rgba(148, 163, 184, 0.22);
+}
+
+.btn-allow-watch {
+  background: rgba(16, 185, 129, 0.14);
+  color: #6ee7b7;
+  border: 1px solid rgba(16, 185, 129, 0.35);
+  transition: transform var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out), background var(--dur-med) var(--ease-out);
+}
+.btn-allow-watch:hover:not(:disabled) {
+  background: rgba(16, 185, 129, 0.24);
+  transform: translateY(-1px);
+}
+.btn-allow-watch:active:not(:disabled) {
+  transform: scale(0.97);
+}
+.btn-allow-watch.is-watching {
+  background: rgba(34, 197, 94, 0.18);
+  color: #86efac;
+  border-color: rgba(34, 197, 94, 0.42);
+  opacity: 0.92;
+}
+
+.harm-reasons-box {
+  margin-top: 8px;
+  padding: 9px 11px;
+  border-radius: 9px;
+  background: rgba(244, 63, 94, 0.07);
+  border: 1px solid rgba(244, 63, 94, 0.24);
+  animation: vigilSlideFade var(--dur-med) var(--ease-out) both;
+}
+.harm-reasons-head {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #fda4af;
+  margin-bottom: 6px;
+}
+.harm-reasons-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.harm-reason-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.harm-reason-icon {
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: #fb7185;
+}
+.harm-sev-suspicious .harm-reason-icon {
+  color: #fbbf24;
+}
+
+.tamper-banner-info {
+  background: rgba(34, 211, 238, 0.09);
+  border-color: rgba(34, 211, 238, 0.3);
+  color: #e0f2fe;
+}
+.tamper-banner-info .tamper-banner-icon {
+  color: #38bdf8;
+}
+
+.rescue-scanners-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  margin: 10px 0 8px;
+}
+.rescue-scanner-item {
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border);
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+.rescue-scanner-item:hover {
+  transform: translateY(-1px);
+}
+.rescue-scanner-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  color: var(--cyan);
+}
+
+@keyframes vigilSlideFade {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}

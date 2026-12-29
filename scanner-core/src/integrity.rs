@@ -41,6 +41,8 @@ pub struct DefenderStatus {
     pub realtime_enabled: Option<bool>,
     pub service_enabled: Option<bool>,
     pub disabled_warning: Option<String>,
+    #[serde(default)]
+    pub not_installed_note: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -82,11 +84,26 @@ pub struct RootkitIndicator {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RescueScannerOption {
+    pub name: String,
+    pub url: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RootkitAssessment {
     pub should_show_guidance: bool,
     pub indicators: Vec<RootkitIndicator>,
     pub summary: String,
     pub manual_steps: Vec<String>,
+    #[serde(default = "default_true_bool")]
+    pub defender_available: bool,
+    #[serde(default)]
+    pub rescue_scanners: Vec<RescueScannerOption>,
+}
+
+fn default_true_bool() -> bool {
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -346,6 +363,7 @@ pub fn check_defender_status() -> DefenderStatus {
                         } else {
                             None
                         },
+                        not_installed_note: None,
                     };
                 }
             }
@@ -356,6 +374,9 @@ pub fn check_defender_status() -> DefenderStatus {
             realtime_enabled: None,
             service_enabled: None,
             disabled_warning: None,
+            not_installed_note: Some(
+                "Microsoft Defender is not installed on this PC. Vigil scans on-demand (and monitors passively if Sentry is enabled), so no always-on real-time antivirus is currently active.".to_string(),
+            ),
         }
     }
     #[cfg(not(windows))]
@@ -366,6 +387,7 @@ pub fn check_defender_status() -> DefenderStatus {
             realtime_enabled: Some(true),
             service_enabled: Some(true),
             disabled_warning: None,
+            not_installed_note: None,
         }
     }
 }
@@ -506,25 +528,55 @@ pub fn assess_rootkit_indicators(
         }
     }
 
+    let defender_available = tamper_status.map(|s| s.defender.available).unwrap_or(true);
     let should_show = !indicators.is_empty();
+
+    let rescue_scanners = vec![
+        RescueScannerOption {
+            name: "Kaspersky Rescue Disk".to_string(),
+            url: "https://www.kaspersky.com/downloads/free-rescue-disk".to_string(),
+            note: "Free bootable Linux rescue USB that scans Windows drives offline before Windows starts.".to_string(),
+        },
+        RescueScannerOption {
+            name: "ESET SysRescue Live".to_string(),
+            url: "https://www.eset.com/int/support/sysrescue/".to_string(),
+            note: "Free bootable offline cleaner for stubborn rootkits and locked system infections.".to_string(),
+        },
+    ];
+
     let summary = if should_show {
-        "Kernel-level malware (rootkits) can hide files, processes, and persistence from any normal user-mode app, including Vigil. Running Microsoft Defender Offline scans your PC before Windows loads.".to_string()
+        if defender_available {
+            "Kernel-level malware (rootkits) can hide files, processes, and persistence from any normal user-mode app, including Vigil. Running Microsoft Defender Offline scans your PC before Windows loads.".to_string()
+        } else {
+            "Microsoft Defender is not installed on this PC, so Defender Offline is unavailable. To check for kernel-level rootkits before Windows loads, boot from a free USB rescue scanner such as Kaspersky Rescue Disk or ESET SysRescue Live.".to_string()
+        }
     } else {
         "No rootkit indicators were observed in the current cross-view checks.".to_string()
     };
 
-    let manual_steps = vec![
-        "Open Windows Security (Start menu → Windows Security).".to_string(),
-        "Select Virus & threat protection → Scan options.".to_string(),
-        "Choose Microsoft Defender Antivirus (offline scan) and click Scan now.".to_string(),
-        "Save your open work — your PC will restart into the offline scanner and take about 15 minutes.".to_string(),
-    ];
+    let manual_steps = if defender_available {
+        vec![
+            "Open Windows Security (Start menu → Windows Security).".to_string(),
+            "Select Virus & threat protection → Scan options.".to_string(),
+            "Choose Microsoft Defender Antivirus (offline scan) and click Scan now.".to_string(),
+            "Save your open work — your PC will restart into the offline scanner and take about 15 minutes.".to_string(),
+        ]
+    } else {
+        vec![
+            "On a clean PC, download Kaspersky Rescue Disk or ESET SysRescue Live (free ISO).".to_string(),
+            "Write the ISO to a USB flash drive using Rufus or balenaEtcher.".to_string(),
+            "Restart this PC, open the BIOS/UEFI boot menu (usually F12, F8, or Del), and boot from the USB drive.".to_string(),
+            "Run a full offline scan of your Windows drive before Windows loads.".to_string(),
+        ]
+    };
 
     RootkitAssessment {
         should_show_guidance: should_show,
         indicators,
         summary,
         manual_steps,
+        defender_available,
+        rescue_scanners,
     }
 }
 

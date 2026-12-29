@@ -21,6 +21,7 @@ import type {
   FamilyQuarantineResult,
   FamilyRestoreResult,
   LolDriversStatus,
+  MalwareHashStatus,
   ToastRecord,
   WatchStatus,
   YaraStatusReport,
@@ -597,4 +598,35 @@ export async function runDefenderOfflineScan(): Promise<string> {
     return res.message;
   }
   return invoke<string>("run_defender_offline_scan");
+}
+
+export async function getMalwareHashesStatus(): Promise<MalwareHashStatus> {
+  if (!isTauriRuntime()) {
+    return previewFetch<MalwareHashStatus>("/api/malware-hashes/status");
+  }
+  return invoke<MalwareHashStatus>("get_malware_hashes_status");
+}
+
+export async function updateMalwareHashesFeed(): Promise<MalwareHashStatus> {
+  if (!isTauriRuntime()) {
+    return previewFetch<MalwareHashStatus>("/api/malware-hashes/update", previewJson({}));
+  }
+  return invoke<MalwareHashStatus>("update_malware_hashes_feed");
+}
+
+export async function allowAndWatchDetection(params: {
+  sha256: string;
+  path: string | null;
+  file_name: string;
+  reason?: string;
+}): Promise<AllowlistEntry> {
+  if (!isTauriRuntime()) {
+    return previewFetch<AllowlistEntry>("/api/allowlist/allow-and-watch", previewJson(params));
+  }
+  return invoke<AllowlistEntry>("allow_and_watch_detection", {
+    sha256: params.sha256,
+    path: params.path,
+    fileName: params.file_name,
+    reason: params.reason ?? null,
+  });
 }

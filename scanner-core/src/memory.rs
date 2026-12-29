@@ -6,6 +6,7 @@
 //!   1 hollowed module, 1 anti-cheat process shown as skipped).
 
 use crate::models::{
+    ThreatVerdict,
     AuthenticodeInfo, ClassificationDetail, ClassificationKind, Detection, MemoryDetectionInfo,
     MemoryScanSummary, ResourceAccessReport, ResourceCapability, SkippedProcess,
 };
@@ -332,6 +333,9 @@ pub fn analyze_memory_region(
         safe_file_diffs: vec![],
             behavior_info: None,
             lineage: None,
+            verdict: ThreatVerdict::Harmful,
+            verdict_label: "Harmful (injected executable memory)".to_string(),
+            harm_reasons: vec![],
     })
 }
 

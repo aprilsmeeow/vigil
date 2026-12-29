@@ -1187,6 +1187,12 @@ pub fn apply_lineage_severity(d: &mut Detection, g: &LineageGraph) {
     if bonus == 0 {
         return;
     }
+    if matches!(
+        d.verdict,
+        crate::models::ThreatVerdict::CleanCheat | crate::models::ThreatVerdict::Informational
+    ) {
+        return;
+    }
     let sr = &mut d.severity_reasoning;
     let old = sr.behavior_risk.score;
     let new = (old as u16 + bonus).min(100) as u8;

@@ -10,6 +10,7 @@ pub mod remediation;
 pub mod memory;
 pub mod watch;
 pub mod guard;
+pub mod hashes;
 pub mod history;
 pub mod lineage;
 pub mod models;
@@ -1069,4 +1070,133 @@ rule Custom_Beacon_PE {
         assert!(restored.sha256_verified);
         assert_eq!(fs::read(&loader_path).unwrap(), orig_bytes);
     }
+
+    #[test]
+    fn v12_cheat_aware_verdicts_harm_check_packer_low_and_quiet_toasts() {
+        use crate::behavior::should_emit_toast_for_detection;
+        use crate::models::ThreatVerdict;
+        use crate::scanner::scan_single_file_full;
+        use crate::yara::YaraEngine;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let yara = YaraEngine::load_with_bundled(&[]);
+
+        // 1. Plain clean cheat loader -> CleanCheat, Low severity, NO toast
+        let clean_cheat_path = root.join("warthunder_esp_clean.exe");
+        let clean_cheat_pe = build_synthetic_pe(
+            b".text\0\0\0",
+            b"OpenProcess VirtualAllocEx WriteProcessMemory CreateRemoteThread aces.exe aimbot wallhack ManualMap",
+        );
+        fs::write(&clean_cheat_path, &clean_cheat_pe).unwrap();
+        let (det_clean, _) = scan_single_file_full(&clean_cheat_path, Some(&yara), None, &[]);
+        let det_clean = det_clean.expect("clean cheat should be identified");
+        assert_eq!(det_clean.classification.kind, ClassificationKind::CheatLoader);
+        assert_eq!(det_clean.verdict, ThreatVerdict::CleanCheat);
+        assert_eq!(det_clean.verdict_label, "Cheat, looks clean");
+        assert_eq!(det_clean.severity, SeverityLevel::Low);
+        assert!(det_clean.harm_reasons.is_empty());
+        assert!(!should_emit_toast_for_detection(&det_clean, SeverityLevel::Low));
+
+        // 2. Trojanized cheat loader (steals Discord token + Discord webhook exfil) -> Harmful, High/Critical
+        let bad_cheat_path = root.join("free_esp_stealer.exe");
+        let bad_cheat_pe = build_synthetic_pe(
+            b".text\0\0\0",
+            b"OpenProcess WriteProcessMemory aimbot discord\\Local Storage\\leveldb dQw4w9WgXcQ: https://discord.com/api/webhooks/123456789/secret Login Data",
+        );
+        fs::write(&bad_cheat_path, &bad_cheat_pe).unwrap();
+        let (det_bad, _) = scan_single_file_full(&bad_cheat_path, Some(&yara), None, &[]);
+        let det_bad = det_bad.expect("trojanized cheat must be flagged");
+        assert_eq!(det_bad.verdict, ThreatVerdict::Harmful);
+        assert!(det_bad.verdict_label.contains("Harmful"));
+        assert!(det_bad.severity >= SeverityLevel::High);
+        assert!(det_bad.harm_reasons.iter().any(|r| r.category == "discord_token_theft"));
+        assert!(det_bad.harm_reasons.iter().any(|r| r.category == "webhook_exfil"));
+        assert!(should_emit_toast_for_detection(&det_bad, SeverityLevel::High));
+
+        // 3. Cheat with unnecessary persistence only -> Suspicious, Medium
+        let persist_cheat_path = root.join("trainer_persist.exe");
+        let persist_pe = build_synthetic_pe(
+            b".text\0\0\0",
+            b"OpenProcess VirtualAllocEx WriteProcessMemory CreateRemoteThread aimbot wallhack CurrentVersion\\Run",
+        );
+        fs::write(&persist_cheat_path, &persist_pe).unwrap();
+        let (det_pers, _) = scan_single_file_full(&persist_cheat_path, Some(&yara), None, &[]);
+        let det_pers = det_pers.expect("persistent cheat should be flagged");
+        assert_eq!(det_pers.verdict, ThreatVerdict::Suspicious);
+        assert!(det_pers.verdict_label.contains("Suspicious"));
+        assert_eq!(det_pers.severity, SeverityLevel::Medium);
+
+        // 4. Packer-only (Themida + high entropy, no harm traits) -> Informational, Low (NEVER High!), NO toast
+        let packed_path = root.join("themida_only.exe");
+        let packed_pe = build_synthetic_pe(b".themida", &high_entropy_bytes(8192));
+        fs::write(&packed_path, &packed_pe).unwrap();
+        let (det_pack, _) = scan_single_file_full(&packed_path, Some(&yara), None, &[]);
+        let det_pack = det_pack.expect("packed PE should be classified");
+        assert_eq!(det_pack.classification.kind, ClassificationKind::ObfuscatedPacked);
+        assert_eq!(det_pack.verdict, ThreatVerdict::Informational);
+        assert_eq!(det_pack.severity, SeverityLevel::Low);
+        assert!(!should_emit_toast_for_detection(&det_pack, SeverityLevel::Low));
+    }
+
+    #[test]
+    fn v12_one_click_allow_and_watch_and_no_defender_rescue_guidance() {
+        use crate::allowlist::AllowlistStore;
+        use crate::integrity::{
+            assess_rootkit_indicators, DefenderStatus, HiddenProcessFinding, StartupIntegrityStatus,
+        };
+
+        let dir = tempdir().unwrap();
+        let games = dir.path().join("Games");
+        fs::create_dir_all(&games).unwrap();
+        let cheat = games.join("my_cheat.exe");
+        fs::write(&cheat, b"dummy cheat bytes").unwrap();
+
+        let store = AllowlistStore::new(dir.path()).unwrap();
+        let entry = store
+            .allow_and_watch(
+                &sha256_hex(b"dummy cheat bytes"),
+                Some(&cheat.to_string_lossy()),
+                "my_cheat.exe",
+                "Allow & watch",
+                None,
+                &[],
+                Some(dir.path()),
+                15,
+            )
+            .unwrap();
+        let prof = entry.behavior_profile.expect("behavior profile must be configured");
+        assert!(prof.learning_until.is_some());
+        assert!(prof.allowed_paths.iter().any(|p| p.contains("Games")));
+
+        // No-Defender support: missing Defender yields rescue scanner guidance
+        let no_def_status = StartupIntegrityStatus {
+            checked_at: "2026-12-28T00:00:00Z".to_string(),
+            integrity_ok: true,
+            tamper_findings: vec![],
+            unexpected_shutdown: false,
+            unexpected_shutdown_message: None,
+            defender: DefenderStatus {
+                available: false,
+                antivirus_enabled: None,
+                realtime_enabled: None,
+                service_enabled: None,
+                disabled_warning: None,
+                not_installed_note: Some("Microsoft Defender is not installed.".to_string()),
+            },
+        };
+        let hidden = vec![HiddenProcessFinding {
+            pid: 999,
+            name: "ghost.exe".to_string(),
+            seen_in: "NtQuerySystemInformation".to_string(),
+            missing_from: "Toolhelp32".to_string(),
+        }];
+        let assessment = assess_rootkit_indicators(&hidden, &[], &[], Some(&no_def_status));
+        assert!(assessment.should_show_guidance);
+        assert!(!assessment.defender_available);
+        assert!(assessment.rescue_scanners.iter().any(|r| r.name.contains("Kaspersky")));
+        assert!(assessment.rescue_scanners.iter().any(|r| r.name.contains("ESET")));
+        assert!(assessment.manual_steps.iter().any(|s| s.contains("USB")));
+    }
+
 }

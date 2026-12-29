@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import {
   getLolDriversStatus,
+  getMalwareHashesStatus,
   getSettings,
   getYaraStatus,
   keepSafeUpdateBaseline,
@@ -20,12 +21,14 @@ import {
   removeAllowlist,
   saveSettings,
   updateLolDrivers,
+  updateMalwareHashesFeed,
 } from "../api";
 import { usePresence } from "../motion";
 import type {
   AllowlistEntry,
   AppSettings,
   LolDriversStatus,
+  MalwareHashStatus,
   YaraStatusReport,
 } from "../types";
 
@@ -57,6 +60,7 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
   const [newFolder, setNewFolder] = useState("");
   const [yaraStatus, setYaraStatus] = useState<YaraStatusReport | null>(null);
   const [lolStatus, setLolStatus] = useState<LolDriversStatus | null>(null);
+  const [hashStatus, setHashStatus] = useState<MalwareHashStatus | null>(null);
   const [allowlist, setAllowlist] = useState<AllowlistEntry[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const { mounted, shown } = usePresence(open);
@@ -64,16 +68,18 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
 
   const loadAll = async () => {
     try {
-      const [s, y, a, l] = await Promise.all([
+      const [s, y, a, l, h] = await Promise.all([
         getSettings(),
         getYaraStatus(),
         listAllowlist(),
         getLolDriversStatus(),
+        getMalwareHashesStatus(),
       ]);
       setSettings(s);
       setYaraStatus(y);
       setAllowlist(a);
       setLolStatus(l);
+      setHashStatus(h);
     } catch (e) {
       setNotice("Failed to load settings: " + String(e));
     }
@@ -285,8 +291,40 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
               </div>
 
               <div className="card" style={{ padding: 14 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <div>
+                    <div style={{ fontWeight: 600, fontSize: 13 }}>Offline Malware SHA-256 Hash List</div>
+                    <div style={{ fontSize: 12, opacity: 0.78 }}>
+                      {hashStatus
+                        ? `${hashStatus.entry_count.toLocaleString()} active malware hashes (${hashStatus.source})`
+                        : "Bundled offline snapshot"}
+                    </div>
+                  </div>
+                  <button
+                    className="btn btn-secondary"
+                    onClick={async () => {
+                      setSaving(true);
+                      try {
+                        const updated = await updateMalwareHashesFeed();
+                        setHashStatus(updated);
+                        setNotice("Updated malware hash list (" + updated.entry_count.toLocaleString() + " hashes).");
+                      } catch (e) {
+                        setNotice("Hash list update failed (offline snapshot still active): " + String(e));
+                      } finally {
+                        setSaving(false);
+                      }
+                    }}
+                    disabled={saving}
+                  >
+                    <RefreshCw size={13} />
+                    <span>Update Hash List</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="card" style={{ padding: 14 }}>
                 <div style={{ fontWeight: 600, fontSize: 13, marginBottom: 6 }}>
-                  YARA Rule Folders ({yaraStatus?.loaded_rules?.length ?? 0} rules loaded)
+                  YARA Rules ({(yaraStatus?.bundled_rule_count ?? 0) + (yaraStatus?.user_rule_count ?? 0)} loaded — {yaraStatus?.bundled_rule_count ?? 0} bundled GPL-compatible + {yaraStatus?.user_rule_count ?? 0} custom)
                 </div>
                 <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
                   <input

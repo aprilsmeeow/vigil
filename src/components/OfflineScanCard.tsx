@@ -1,8 +1,9 @@
 import { useState } from "react";
 import { createPortal } from "react-dom";
-import { ShieldAlert, Power, ChevronDown } from "lucide-react";
+import { ShieldAlert, Power, ChevronDown, ExternalLink } from "lucide-react";
 import { Collapse, DUR, usePresence } from "../motion";
 import { runDefenderOfflineScan } from "../api";
+import { RescueUsbIcon } from "./VigilIcons";
 import type { RootkitAssessment } from "../types";
 
 interface OfflineScanCardProps {
@@ -17,6 +18,9 @@ export function OfflineScanCard({ assessment }: OfflineScanCardProps) {
   const confirmPresence = usePresence(confirmOpen, DUR.med);
 
   if (!assessment || !assessment.should_show_guidance) return null;
+
+  const defenderAvailable = assessment.defender_available !== false;
+  const rescueScanners = assessment.rescue_scanners ?? [];
 
   const handleConfirm = async () => {
     setBusy(true);
@@ -36,20 +40,26 @@ export function OfflineScanCard({ assessment }: OfflineScanCardProps) {
     <div className="card offline-scan-card">
       <div className="offline-scan-head">
         <div className="offline-scan-title">
-          <ShieldAlert size={18} className="offline-scan-icon" />
+          {defenderAvailable ? (
+            <ShieldAlert size={18} className="offline-scan-icon" />
+          ) : (
+            <RescueUsbIcon size={19} className="offline-scan-icon" />
+          )}
           <div>
-            <h3>Offline Scan Recommended</h3>
+            <h3>{defenderAvailable ? "Offline Scan Recommended" : "Bootable Rescue Scan Recommended"}</h3>
             <p className="muted-sm">{assessment.summary}</p>
           </div>
         </div>
-        <button
-          type="button"
-          className="btn btn-secondary"
-          onClick={() => setConfirmOpen(true)}
-        >
-          <Power size={14} />
-          <span>Run Defender Offline</span>
-        </button>
+        {defenderAvailable && (
+          <button
+            type="button"
+            className="btn btn-secondary"
+            onClick={() => setConfirmOpen(true)}
+          >
+            <Power size={14} />
+            <span>Run Defender Offline</span>
+          </button>
+        )}
       </div>
 
       <div className="offline-indicators">
@@ -61,12 +71,40 @@ export function OfflineScanCard({ assessment }: OfflineScanCardProps) {
         ))}
       </div>
 
+      {!defenderAvailable && rescueScanners.length > 0 && (
+        <div className="rescue-scanners-grid">
+          {rescueScanners.map((sc) => (
+            <div key={sc.name} className="rescue-scanner-item">
+              <div className="rescue-scanner-top">
+                <RescueUsbIcon size={15} />
+                <strong>{sc.name}</strong>
+              </div>
+              <p className="muted-sm" style={{ margin: "4px 0 8px" }}>{sc.note}</p>
+              <a
+                href={sc.url}
+                target="_blank"
+                rel="noreferrer"
+                className="btn-link"
+                style={{ fontSize: 12, display: "inline-flex", alignItems: "center", gap: 4 }}
+              >
+                <span>Official download page</span>
+                <ExternalLink size={12} />
+              </a>
+            </div>
+          ))}
+        </div>
+      )}
+
       <button
         type="button"
         className="btn-link offline-steps-toggle"
         onClick={() => setShowSteps((v) => !v)}
       >
-        <span>How to run Microsoft Defender Offline manually</span>
+        <span>
+          {defenderAvailable
+            ? "How to run Microsoft Defender Offline manually"
+            : "How to boot from a free USB rescue scanner"}
+        </span>
         <ChevronDown size={13} className={showSteps ? "chev chev-open" : "chev"} />
       </button>
 

@@ -10,11 +10,11 @@ use crate::authenticode::verify_authenticode;
 use crate::models::{
     AuthenticodeInfo, ClassificationDetail, ClassificationKind, Detection, DriverAuditItem,
     DriverDetectionInfo, LolDriversStatus, ResourceAccessReport, ResourceCapability,
-    SignatureStatus,
+    SignatureStatus, ThreatVerdict,
 };
 use crate::quarantine::sha256_hex;
 use crate::rules::BehaviorTag;
-use crate::severity::compute_severity_with_signature;
+use crate::severity::compute_severity_for_verdict;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -307,8 +307,14 @@ pub fn driver_item_to_detection(item: &DriverAuditItem) -> Option<Detection> {
         .clone()
         .unwrap_or_else(|| format!("driver://{}", item.name));
 
-    let (severity, severity_reasoning) = compute_severity_with_signature(
+    let drv_verdict = if item.is_loldriver {
+        ThreatVerdict::Harmful
+    } else {
+        ThreatVerdict::Suspicious
+    };
+    let (severity, severity_reasoning) = compute_severity_for_verdict(
         kind,
+        drv_verdict,
         confidence,
         &behavior_tags,
         Path::new(&path_str),
@@ -382,6 +388,9 @@ pub fn driver_item_to_detection(item: &DriverAuditItem) -> Option<Detection> {
         safe_file_diffs: vec![],
             behavior_info: None,
             lineage: None,
+            verdict: if item.is_loldriver { ThreatVerdict::Harmful } else { ThreatVerdict::Suspicious },
+            verdict_label: if item.is_loldriver { format!("Harmful (vulnerable driver: {})", item.name) } else { format!("Suspicious (unsigned driver: {})", item.name) },
+            harm_reasons: vec![],
     })
 }
 

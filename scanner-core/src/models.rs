@@ -38,6 +38,50 @@ impl SeverityLevel {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThreatVerdict {
+    /// Plain cheat/loader with no harmful traits detected ("Cheat, looks clean")
+    CleanCheat,
+    /// Informational / packer-only binary with no harmful traits
+    Informational,
+    /// Moderate risk or unusual persistence/traits worth reviewing
+    Suspicious,
+    /// Confirmed or strongly indicated harmful behavior (stealer, webhook exfil, RAT, miner, malware)
+    Harmful,
+}
+
+impl Default for ThreatVerdict {
+    fn default() -> Self {
+        ThreatVerdict::Suspicious
+    }
+}
+
+impl ThreatVerdict {
+    pub fn display_label(&self) -> &'static str {
+        match self {
+            ThreatVerdict::CleanCheat => "Cheat, looks clean",
+            ThreatVerdict::Informational => "Packed (no harmful traits)",
+            ThreatVerdict::Suspicious => "Suspicious",
+            ThreatVerdict::Harmful => "Harmful",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheatHarmReason {
+    /// Machine category e.g. "discord_token_theft", "webhook_exfil", "browser_credential_theft",
+    /// "crypto_miner", "crypto_clipper", "rat_remote_access", "ransomware_pattern", "unnecessary_persistence"
+    pub category: String,
+    /// Short human-readable label e.g. "steals Discord token"
+    pub summary: String,
+    /// Concrete static or behavioral evidence
+    pub evidence: String,
+    /// "harmful" | "suspicious"
+    pub severity: String,
+}
+
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SignatureStatus {
@@ -321,6 +365,15 @@ pub struct Detection {
     /// Family Tree: children, dropped files, copies, embedded payloads, persistence links
     #[serde(default)]
     pub lineage: Option<LineageGraph>,
+    /// Cheat-aware verdict (CleanCheat / Informational / Suspicious / Harmful)
+    #[serde(default)]
+    pub verdict: ThreatVerdict,
+    /// Specific human-readable verdict e.g. "Cheat, looks clean" or "Harmful (steals Discord token)"
+    #[serde(default)]
+    pub verdict_label: String,
+    /// Specific cheat-harm / stealer / exfil reasons when present
+    #[serde(default)]
+    pub harm_reasons: Vec<CheatHarmReason>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -726,6 +779,13 @@ pub struct LolDriversStatus {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MalwareHashStatus {
+    pub source: String,
+    pub updated_at: String,
+    pub entry_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReputationProviderResult {
     pub provider: String,
     pub status: String,
@@ -766,6 +826,12 @@ pub struct YaraStatusReport {
     pub loaded_rules: Vec<YaraRuleSummary>,
     pub errors: Vec<YaraLoadError>,
     pub supported_subset: String,
+    #[serde(default)]
+    pub bundled_rule_count: usize,
+    #[serde(default)]
+    pub user_rule_count: usize,
+    #[serde(default)]
+    pub skipped_bundled_count: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

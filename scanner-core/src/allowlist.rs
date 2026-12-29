@@ -8,7 +8,7 @@ use crate::behavior::{default_behavior_profile, enable_learning_window};
 use crate::models::{
     AllowlistEntry, AuthenticodeInfo, ClassificationDetail, ClassificationKind, Detection,
     ResourceAccessReport, ResourceCapability, SafeFileBaseline, SafeFileFieldDiff,
-    SafeFileSnapshot, SignatureStatus, StartupItem,
+    SafeFileSnapshot, SignatureStatus, StartupItem, ThreatVerdict,
 };
 use crate::quarantine::sha256_hex;
 use crate::resources::analyze_resource_access;
@@ -397,6 +397,9 @@ pub fn build_safe_file_drift_detection(
         safe_file_diffs: diffs,
         behavior_info: None,
         lineage: None,
+        verdict: ThreatVerdict::Suspicious,
+        verdict_label: "Suspicious (safe file changed since baseline)".to_string(),
+        harm_reasons: vec![],
     }
 }
 
@@ -483,6 +486,47 @@ impl AllowlistStore {
         };
         entries.insert(0, entry.clone());
         self.write_all(&entries)?;
+        Ok(entry)
+    }
+
+
+    /// One-click "Allow & watch": adds a cheat/file to the allowlist with baseline,
+    /// configures its allowed scope (own folder + auto-detected game folders + Temp),
+    /// and starts a Sentry learning window so Vigil alerts only on sensitive-data access
+    /// or unusual outbound network activity.
+    pub fn allow_and_watch(
+        &self,
+        sha256: &str,
+        path: Option<&str>,
+        file_name: &str,
+        reason: &str,
+        yara: Option<&YaraEngine>,
+        startup_items: &[StartupItem],
+        sandbox_root: Option<&Path>,
+        learning_minutes: i64,
+    ) -> Result<AllowlistEntry, AllowlistError> {
+        let _ = (yara, startup_items);
+        let mut entry = self.add(
+            sha256.to_string(),
+            path.map(|s| s.to_string()),
+            file_name.to_string(),
+            reason.to_string(),
+        )?;
+        let detected_games = crate::behavior::detect_game_folders(sandbox_root);
+        let primary_game = detected_games.first().map(|s| s.as_str());
+        let mut profile = default_behavior_profile(path, file_name, primary_game);
+        for extra_gf in detected_games.iter().skip(1) {
+            if !profile
+                .allowed_paths
+                .iter()
+                .any(|p| p.eq_ignore_ascii_case(extra_gf))
+            {
+                profile.allowed_paths.push(extra_gf.clone());
+            }
+        }
+        enable_learning_window(&mut profile, learning_minutes.max(5) as u32);
+        entry.behavior_profile = Some(profile.clone());
+        let _ = self.update_behavior_profile(&entry.id, profile)?;
         Ok(entry)
     }
 

@@ -5,6 +5,8 @@ use scanner_core::behavior::{
     is_process_elevated, relaunch_as_admin, should_emit_toast, ToastHistoryStore,
 };
 use scanner_core::drivers::{update_loldrivers_from_network, LolDriversDb};
+use scanner_core::hashes::{update_malware_hashes, MalwareHashDb};
+use scanner_core::models::MalwareHashStatus;
 use scanner_core::etw::EtwConsumerController;
 use scanner_core::forensics::{collect_detection_history, DetectionHistory};
 use scanner_core::integrity::{
@@ -137,7 +139,7 @@ fn start_scan(
     let settings = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
-    let yara = Arc::new(YaraEngine::load_from_folders(&settings.yara_rule_folders));
+    let yara = Arc::new(YaraEngine::load_with_bundled(&settings.yara_rule_folders));
     let allowlist = AllowlistStore::new(&state.data_dir)
         .and_then(|s| s.list())
         .unwrap_or_default();
@@ -351,7 +353,7 @@ fn get_yara_status(state: State<'_, AppState>) -> Result<YaraStatusReport, Strin
     let settings = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
-    let engine = YaraEngine::load_from_folders(&settings.yara_rule_folders);
+    let engine = YaraEngine::load_with_bundled(&settings.yara_rule_folders);
     Ok(engine.status_report())
 }
 
@@ -524,6 +526,59 @@ fn update_loldrivers(state: State<'_, AppState>) -> Result<LolDriversStatus, Str
 }
 
 #[tauri::command]
+fn get_malware_hashes_status(state: State<'_, AppState>) -> MalwareHashStatus {
+    MalwareHashDb::load(Some(&state.data_dir)).status()
+}
+
+#[tauri::command]
+fn update_malware_hashes_feed(state: State<'_, AppState>) -> Result<MalwareHashStatus, String> {
+    let settings = SettingsStore::new(&state.data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let key_trimmed = settings.malwarebazaar_auth_key.trim();
+    let key = if key_trimmed.is_empty() { None } else { Some(key_trimmed) };
+    update_malware_hashes(&state.data_dir, key)
+}
+
+#[tauri::command]
+fn allow_and_watch_detection(
+    state: State<'_, AppState>,
+    sha256: String,
+    path: Option<String>,
+    file_name: String,
+    reason: Option<String>,
+) -> Result<AllowlistEntry, String> {
+    let settings = SettingsStore::new(&state.data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let yara = YaraEngine::load_with_bundled(&settings.yara_rule_folders);
+    let startup = run_startup_audit(None);
+    let store = AllowlistStore::new(&state.data_dir).map_err(|e| e.to_string())?;
+    let entry = store
+        .allow_and_watch(
+            &sha256,
+            path.as_deref(),
+            &file_name,
+            reason
+                .as_deref()
+                .unwrap_or("Allowed & watched via one-click cheat protection"),
+            Some(&yara),
+            &startup,
+            None,
+            15,
+        )
+        .map_err(|e| e.to_string())?;
+    // Ensure Sentry passive behavior monitoring is enabled when user clicks "Allow & watch"
+    if let Ok(s_store) = SettingsStore::new(&state.data_dir) {
+        let _ = s_store.update(|s| {
+            s.watch_mode_enabled = true;
+        });
+    }
+    Ok(entry)
+}
+
+
+#[tauri::command]
 fn keep_safe_update_baseline(
     state: State<'_, AppState>,
     id: String,
@@ -531,7 +586,7 @@ fn keep_safe_update_baseline(
     let settings = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
-    let yara = YaraEngine::load_from_folders(&settings.yara_rule_folders);
+    let yara = YaraEngine::load_with_bundled(&settings.yara_rule_folders);
     let startup = run_startup_audit(None);
     AllowlistStore::new(&state.data_dir)
         .and_then(|s| s.update_baseline(&id, Some(&yara), &startup))
@@ -762,7 +817,7 @@ fn spawn_passive_watch_loop(app: AppHandle, data_dir: PathBuf, vault_dir: PathBu
 
                 let ready = debouncer.drain_ready(Instant::now());
                 if !ready.is_empty() {
-                    let yara = YaraEngine::load_from_folders(&settings.yara_rule_folders);
+                    let yara = YaraEngine::load_with_bundled(&settings.yara_rule_folders);
                     for p in ready {
                         let dets = handle_watched_file_event(&p, &data_dir, Some(&yara));
                         for det in dets {
@@ -982,6 +1037,9 @@ pub fn run() {
             record_schedule_run,
             get_loldrivers_status,
             update_loldrivers,
+            get_malware_hashes_status,
+            update_malware_hashes_feed,
+            allow_and_watch_detection,
             get_watch_status,
             set_watch_mode,
             set_watch_paused,

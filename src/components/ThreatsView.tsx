@@ -30,6 +30,8 @@ import type {
 import { getRunningProcessesForFile } from "../api";
 import { FamilyTree } from "./FamilyTree";
 import { DetectionHistoryCard } from "./DetectionHistoryCard";
+import { AllowWatchIcon, HarmCategoryIcon, VerdictIcon } from "./VigilIcons";
+import { allowAndWatchDetection } from "../api";
 
 interface ThreatsViewProps {
   activeScan: ScanRecord | null;
@@ -46,6 +48,23 @@ interface ThreatsViewProps {
   onStopAndQuarantine: (detection: Detection) => Promise<StopAndQuarantineResult>;
   onScheduleRebootQuarantine: (detection: Detection) => Promise<PendingRebootEntry>;
   onCancelPendingReboot: (id: string) => Promise<void>;
+}
+
+
+function resolveVerdict(det: Detection): "clean_cheat" | "informational" | "suspicious" | "harmful" {
+  if (det.verdict) return det.verdict;
+  if (det.classification.kind === "cheat_loader") return "clean_cheat";
+  if (det.classification.kind === "obfuscated_packed") return "informational";
+  return det.severity === "low" || det.severity === "medium" ? "suspicious" : "harmful";
+}
+
+function resolveVerdictLabel(det: Detection): string {
+  if (det.verdict_label && det.verdict_label.trim()) return det.verdict_label;
+  const v = resolveVerdict(det);
+  if (v === "clean_cheat") return "Cheat, looks clean";
+  if (v === "informational") return "Packed (no harmful traits)";
+  if (v === "suspicious") return "Suspicious";
+  return "Harmful";
 }
 
 function classificationLabel(det: Detection): string {
@@ -110,6 +129,7 @@ export function ThreatsView({
   const [stopModalMsg, setStopModalMsg] = useState<string | null>(null);
   const [safeIncludePath, setSafeIncludePath] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [watchedIds, setWatchedIds] = useState<Record<string, boolean>>({});
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [expandedTimeline, setExpandedTimeline] = useState<Record<string, boolean>>({});
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -286,15 +306,29 @@ export function ThreatsView({
               const sr = det.severity_reasoning;
               const sig = signatureBadge(det.signature);
               const yaraRules = det.classification.yara_rules ?? [];
+              const verdict = resolveVerdict(det);
+              const verdictLabel = resolveVerdictLabel(det);
+              const harmReasons = det.harm_reasons ?? [];
+              const isWatched = Boolean(watchedIds[det.id] || det.allowlisted);
+              const cardAccent =
+                verdict === "clean_cheat"
+                  ? " threat-card-clean-cheat"
+                  : verdict === "informational"
+                    ? " threat-card-info"
+                    : "";
 
               return (
                 <article
                   key={`${activeScan?.id ?? "scan"}-${det.id}`}
                   id={`threat-${det.id}`}
-                  className={`${leavingIds[det.id] ? "card threat-card is-leaving" : "card threat-card"}${highlightId === det.id ? " threat-highlight" : ""}`}
+                  className={`${leavingIds[det.id] ? "card threat-card is-leaving" : "card threat-card"}${cardAccent}${highlightId === det.id ? " threat-highlight" : ""}`}
                 >
                   <div className="threat-top">
                     <div className="threat-badges">
+                      <span className={`badge verdict-pill verdict-${verdict}`}>
+                        <VerdictIcon verdict={verdict} size={13} />
+                        <span>{verdictLabel}</span>
+                      </span>
                       <span className={`badge badge-${det.severity}`}>
                         {det.severity.toUpperCase()} · {sr.composite_score}/100
                       </span>
@@ -358,14 +392,44 @@ export function ThreatsView({
                         <Eye size={14} />
                         <span>Inspect</span>
                       </button>
+                      {!det.memory_info && !det.quarantined && (
+                        <button
+                          className={`btn btn-sm btn-allow-watch${isWatched ? " is-watching" : ""}`}
+                          disabled={isWatched || busyId === det.id}
+                          onClick={async () => {
+                            setBusyId(det.id);
+                            setFeedback(null);
+                            try {
+                              await allowAndWatchDetection({
+                                sha256: det.sha256,
+                                path: det.file_path,
+                                file_name: det.file_name,
+                                reason: "Allowed & watched via one-click cheat protection",
+                              });
+                              setWatchedIds((prev) => ({ ...prev, [det.id]: true }));
+                              setFeedback(
+                                `Allowed & watching "${det.file_name}". Sentry is learning its normal scope and will only alert if it touches passwords, tokens, wallets, or unusual network targets.`
+                              );
+                            } catch (err) {
+                              setFeedback(`Allow & watch failed: ${String(err)}`);
+                            } finally {
+                              setBusyId(null);
+                            }
+                          }}
+                          title="One-click: allow this file and have Sentry learn its normal scope (game folder & config) while watching for password/token/wallet theft"
+                        >
+                          <AllowWatchIcon size={14} />
+                          <span>{isWatched ? "Watching" : "Allow & watch"}</span>
+                        </button>
+                      )}
                       <button
                         className="btn btn-secondary btn-sm"
-                        disabled={det.allowlisted || busyId === det.id}
+                        disabled={isWatched || busyId === det.id}
                         onClick={() => setSafeModalDet(det)}
                         title="Add SHA-256 to Allowlist so future scans suppress this file"
                       >
                         <ShieldCheck size={14} />
-                        <span>{det.allowlisted ? "Safe" : "Mark Safe"}</span>
+                        <span>{isWatched ? "Safe" : "Mark Safe"}</span>
                       </button>
                       {!det.memory_info && !det.quarantined && (
                         <button
@@ -391,6 +455,22 @@ export function ThreatsView({
                   </div>
 
                   <p className="threat-desc">{det.description}</p>
+                  {harmReasons.length > 0 && (
+                    <div className="harm-reasons-box">
+                      <div className="harm-reasons-head">Cheat Harm Check — {harmReasons.length} flag{harmReasons.length === 1 ? "" : "s"}</div>
+                      <div className="harm-reasons-list">
+                        {harmReasons.map((hr, hIdx) => (
+                          <div key={`${det.id}-hr-${hIdx}`} className={`harm-reason-row harm-sev-${hr.severity}`}>
+                            <HarmCategoryIcon category={hr.category} size={13} className="harm-reason-icon" />
+                            <div className="harm-reason-text">
+                              <strong>{hr.summary}</strong>
+                              <span className="muted-sm"> — {hr.evidence}</span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                   {det.memory_info && (
                     <div style={{ marginTop: 8, padding: "8px 10px", borderRadius: 8, background: "rgba(255,255,255,0.03)", border: "1px solid var(--border)", fontSize: 12 }}>
                       <strong>Process Memory:</strong> {det.memory_info.process_name} (PID {det.memory_info.pid}) · Base <span className="mono-inline">{det.memory_info.base_address}</span> · {det.memory_info.protection}

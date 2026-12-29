@@ -6,16 +6,18 @@
 
 use crate::allowlist::AllowlistStore;
 use crate::drivers::run_driver_audit;
+use crate::hashes::MalwareHashDb;
 use crate::memory::run_memory_scan;
 use crate::archive::{inspect_archive, is_supported_archive};
 use crate::authenticode::{inspect_pe_signature_bytes, verify_authenticode};
 use crate::models::{
-    AllowlistEntry, ArchiveNotice, Detection, ScanProgress, ScanRecord, ScanStatus, StartupItem,
+    AllowlistEntry, ArchiveNotice, CheatHarmReason, ClassificationDetail, ClassificationKind,
+    Detection, ScanProgress, ScanRecord, ScanStatus, StartupItem, ThreatVerdict,
 };
 use crate::quarantine::sha256_hex;
 use crate::resources::analyze_resource_access;
 use crate::rules::analyze_bytes_with_yara;
-use crate::severity::compute_severity_with_signature;
+use crate::severity::compute_severity_for_verdict;
 use crate::startup::run_startup_audit;
 use crate::yara::YaraEngine;
 use chrono::Utc;
@@ -191,6 +193,15 @@ pub fn scan_single_file_with_context(
     yara: Option<&YaraEngine>,
     allowlist: &[AllowlistEntry],
 ) -> (Option<Detection>, bool) {
+    scan_single_file_full(path, yara, None, allowlist)
+}
+
+pub fn scan_single_file_full(
+    path: &Path,
+    yara: Option<&YaraEngine>,
+    hash_db: Option<&MalwareHashDb>,
+    allowlist: &[AllowlistEntry],
+) -> (Option<Detection>, bool) {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(_) => return (None, false),
@@ -210,14 +221,64 @@ pub fn scan_single_file_with_context(
         return (None, true);
     }
 
-    let hit = match analyze_bytes_with_yara(path, &data, yara) {
+    // Check bundled/cached offline malware SHA-256 hash database first (O(1))
+    let hash_matched = hash_db.map(|db| db.contains_sha256(&sha256)).unwrap_or(false);
+
+    let mut hit = match analyze_bytes_with_yara(path, &data, yara) {
         Some(h) => h,
+        None if hash_matched => {
+            let reason = CheatHarmReason {
+                category: "known_malware_hash".to_string(),
+                summary: "known malware SHA-256 hash".to_string(),
+                evidence: format!("SHA-256 {} matched bundled active malware hash database", &sha256[..16]),
+                severity: "harmful".to_string(),
+            };
+            crate::rules::AnalysisHit {
+                description: format!(
+                    "File SHA-256 ({}) matched Vigil's offline active malware hash database.",
+                    &sha256[..16]
+                ),
+                classification: ClassificationDetail {
+                    kind: ClassificationKind::Malicious,
+                    family: Some("Known Malware (SHA-256 Hash Match)".to_string()),
+                    confidence: 98,
+                    confidence_band: "Very High".to_string(),
+                    matched_indicators: vec![reason.evidence.clone()],
+                    yara_rules: vec![],
+                },
+                behavior_tags: vec![crate::rules::BehaviorTag {
+                    tag: "known_malware_hash",
+                    risk_points: 95,
+                    detail: "Matched known active malware SHA-256 hash list".to_string(),
+                }],
+                pe_info: None,
+                extracted_strings: vec![],
+                verdict: ThreatVerdict::Harmful,
+                verdict_label: "Harmful (known malware hash)".to_string(),
+                harm_reasons: vec![reason],
+            }
+        }
         None => return (None, false),
     };
 
+    if hash_matched && hit.verdict != ThreatVerdict::Harmful {
+        hit.verdict = ThreatVerdict::Harmful;
+        hit.verdict_label = "Harmful (known malware hash)".to_string();
+        hit.harm_reasons.insert(
+            0,
+            CheatHarmReason {
+                category: "known_malware_hash".to_string(),
+                summary: "known malware SHA-256 hash".to_string(),
+                evidence: format!("SHA-256 {} matched offline malware hash database", &sha256[..16]),
+                severity: "harmful".to_string(),
+            },
+        );
+    }
+
     let signature = verify_authenticode(path, &data);
-    let (severity, severity_reasoning) = compute_severity_with_signature(
+    let (severity, severity_reasoning) = compute_severity_for_verdict(
         hit.classification.kind,
+        hit.verdict,
         hit.classification.confidence,
         &hit.behavior_tags,
         path,
@@ -257,6 +318,9 @@ pub fn scan_single_file_with_context(
             safe_file_diffs: vec![],
             behavior_info: None,
             lineage: None,
+            verdict: hit.verdict,
+            verdict_label: hit.verdict_label,
+            harm_reasons: hit.harm_reasons,
         }),
         false,
     )
@@ -265,6 +329,7 @@ pub fn scan_single_file_with_context(
 fn scan_archive_file(
     archive_path: &Path,
     yara: Option<&YaraEngine>,
+    hash_db: Option<&MalwareHashDb>,
     allowlist: &[AllowlistEntry],
 ) -> (Vec<Detection>, Vec<ArchiveNotice>, u64) {
     let mut detections = Vec::new();
@@ -291,8 +356,14 @@ fn scan_archive_file(
         let inner_path = Path::new(&member.inner_name);
         if let Some(hit) = analyze_bytes_with_yara(inner_path, &member.bytes, yara) {
             let signature = inspect_pe_signature_bytes(&member.bytes);
-            let (severity, severity_reasoning) = compute_severity_with_signature(
+            let mut hit = hit;
+            if hash_db.map(|db| db.contains_sha256(&member_sha)).unwrap_or(false) {
+                hit.verdict = ThreatVerdict::Harmful;
+                hit.verdict_label = "Harmful (known malware hash)".to_string();
+            }
+            let (severity, severity_reasoning) = compute_severity_for_verdict(
                 hit.classification.kind,
+                hit.verdict,
                 hit.classification.confidence,
                 &hit.behavior_tags,
                 archive_path,
@@ -327,8 +398,11 @@ fn scan_archive_file(
                 previously_marked_safe: false,
                 allowlist_entry_id: None,
                 safe_file_diffs: vec![],
-            behavior_info: None,
-            lineage: None,
+                behavior_info: None,
+                lineage: None,
+                verdict: hit.verdict,
+                verdict_label: hit.verdict_label,
+                harm_reasons: hit.harm_reasons,
             });
         }
     }
@@ -387,6 +461,7 @@ where
     let mut archive_notices: Vec<ArchiveNotice> = Vec::new();
     let mut cancelled = cancel_flag.load(Ordering::Relaxed);
     let yara_ref = options.yara_engine.as_deref();
+    let hash_db = MalwareHashDb::load(options.data_dir.as_deref());
 
     for file_path in candidate_files {
         if cancel_flag.load(Ordering::Relaxed) {
@@ -396,13 +471,13 @@ where
 
         if is_supported_archive(&file_path) {
             let (mut arch_dets, mut notices, sup) =
-                scan_archive_file(&file_path, yara_ref, &options.allowlist);
+                scan_archive_file(&file_path, yara_ref, Some(&hash_db), &options.allowlist);
             detections.append(&mut arch_dets);
             archive_notices.append(&mut notices);
             suppressed_count += sup;
         } else {
             let (det_opt, sup) =
-                scan_single_file_with_context(&file_path, yara_ref, &options.allowlist);
+                scan_single_file_full(&file_path, yara_ref, Some(&hash_db), &options.allowlist);
             if sup {
                 suppressed_count += 1;
             }

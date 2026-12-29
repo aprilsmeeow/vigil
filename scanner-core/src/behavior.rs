@@ -11,7 +11,7 @@ use crate::models::{
     AllowlistEntry, AppSettings, AuthenticodeInfo, BehaviorEvent, BehaviorProfile,
     BehaviorResponseAction, BehaviorViolationInfo, ClassificationDetail, ClassificationKind,
     Detection, ObservedResourceAccess, PrivateDataCategory, ResourceAccessReport, ResourceCapability, SeverityLevel,
-    SignatureStatus, ToastRecord, WatchActivityEntry,
+    SignatureStatus, ThreatVerdict, ToastRecord, WatchActivityEntry,
 };
 use crate::rules::BehaviorTag;
 use crate::severity::compute_severity_with_signature;
@@ -50,6 +50,14 @@ const PROTECTED_SYSTEM_PROCESSES: &[&str] = &[
 /// Clean results never emit a toast.
 pub fn should_emit_toast(severity: SeverityLevel, min_severity: SeverityLevel) -> bool {
     severity >= min_severity
+}
+
+/// Quiet UX: never emit toasts for clean cheats or packer-only informational items.
+pub fn should_emit_toast_for_detection(det: &Detection, min_severity: SeverityLevel) -> bool {
+    if matches!(det.verdict, ThreatVerdict::CleanCheat | ThreatVerdict::Informational) {
+        return false;
+    }
+    det.severity >= min_severity
 }
 
 /// Auto-detect common Steam and Gaijin / War Thunder game folders (read-only).
@@ -901,6 +909,9 @@ pub fn evaluate_behavior_events(
             quarantine_id: quarantine_id.clone(),
         }),
         lineage: None,
+            verdict: ThreatVerdict::Harmful,
+            verdict_label: "Harmful (runtime behavior violation)".to_string(),
+            harm_reasons: vec![],
     };
 
     // Attach a Family Tree built from the recorded runtime edges (+ dropped-file scan results)

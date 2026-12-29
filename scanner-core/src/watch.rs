@@ -7,7 +7,7 @@
 
 use crate::allowlist::AllowlistStore;
 use crate::archive::{inspect_archive, is_supported_archive};
-use crate::models::{Detection, WatchActivityEntry};
+use crate::models::{Detection, ThreatVerdict, WatchActivityEntry};
 use crate::scanner::scan_single_file_with_context;
 use crate::yara::YaraEngine;
 use chrono::Utc;
@@ -191,6 +191,9 @@ pub fn handle_watched_file_event(
                         safe_file_diffs: vec![],
                         behavior_info: None,
                         lineage: None,
+                        verdict: ThreatVerdict::Suspicious,
+                        verdict_label: "Suspicious (safe file drift)".to_string(),
+                        harm_reasons: vec![],
                     };
                     findings.push(det);
                 }

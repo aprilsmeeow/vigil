@@ -7,6 +7,7 @@
 
 use crate::models::{
     AuthenticodeInfo, ClassificationKind, SeverityFactor, SeverityLevel, SeverityReasoning,
+    ThreatVerdict,
 };
 use crate::rules::BehaviorTag;
 use std::path::Path;
@@ -118,6 +119,47 @@ pub fn compute_severity_with_signature(
     file_path: &Path,
     auth: &AuthenticodeInfo,
 ) -> (SeverityLevel, SeverityReasoning) {
+    let inferred = match kind {
+        ClassificationKind::Malicious => ThreatVerdict::Harmful,
+        ClassificationKind::ObfuscatedPacked => {
+            let has_harmful_tag = behavior_tags
+                .iter()
+                .any(|t| t.tag != "packing_obfuscation" && t.risk_points >= 65);
+            if has_harmful_tag {
+                ThreatVerdict::Harmful
+            } else {
+                ThreatVerdict::Informational
+            }
+        }
+        ClassificationKind::CheatLoader => {
+            let has_harmful_tag = behavior_tags
+                .iter()
+                .any(|t| t.tag == "cheat_harm_trait" || t.tag == "yara_rule_match");
+            if has_harmful_tag {
+                ThreatVerdict::Harmful
+            } else {
+                ThreatVerdict::CleanCheat
+            }
+        }
+    };
+    compute_severity_for_verdict(
+        kind,
+        inferred,
+        signature_confidence,
+        behavior_tags,
+        file_path,
+        auth,
+    )
+}
+
+pub fn compute_severity_for_verdict(
+    kind: ClassificationKind,
+    verdict: ThreatVerdict,
+    signature_confidence: u8,
+    behavior_tags: &[BehaviorTag],
+    file_path: &Path,
+    auth: &AuthenticodeInfo,
+) -> (SeverityLevel, SeverityReasoning) {
     let (behavior_score, behavior_exp) = assess_behavior(kind, behavior_tags);
     let (location_score, location_exp) = assess_location(file_path);
 
@@ -132,7 +174,36 @@ pub fn compute_severity_with_signature(
         + location_score as i32 * WEIGHT_LOCATION as i32)
         / 100;
 
-    let adjusted = (base_composite + auth.severity_modifier as i32).clamp(0, 100) as u8;
+    let mut capped_base = base_composite;
+    let mut verdict_note = String::new();
+    match verdict {
+        ThreatVerdict::CleanCheat => {
+            if capped_base > 28 {
+                capped_base = 28;
+            }
+            verdict_note = " Capped at Low: plain cheat/loader with no harmful traits detected.".to_string();
+        }
+        ThreatVerdict::Informational => {
+            if capped_base > 32 {
+                capped_base = 32;
+            }
+            verdict_note = " Capped at Low (Informational): packing/obfuscation alone is not malicious.".to_string();
+        }
+        ThreatVerdict::Suspicious => {
+            capped_base = capped_base.clamp(45, 61);
+        }
+        ThreatVerdict::Harmful => {
+            if behavior_tags.iter().any(|t| t.tag == "cheat_harm_trait") && capped_base < 72 {
+                capped_base = 72;
+            }
+        }
+    }
+
+    let mut adjusted = (capped_base + auth.severity_modifier as i32).clamp(0, 100) as u8;
+    // Keep packer-only and clean-cheat within Low (<= 38) even if signature is invalid
+    if matches!(verdict, ThreatVerdict::CleanCheat | ThreatVerdict::Informational) && adjusted > 38 {
+        adjusted = 38;
+    }
 
     let level = match adjusted {
         80..=100 => SeverityLevel::Critical,
@@ -159,7 +230,7 @@ pub fn compute_severity_with_signature(
         signature_confidence,
         behavior_score,
         location_score,
-        auth_clause
+        format!("{}{}", auth_clause, verdict_note)
     );
 
     let reasoning = SeverityReasoning {

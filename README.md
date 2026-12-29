@@ -1,71 +1,32 @@
-<div align="center">
-  <img src="public/vigil-logo.svg" alt="Vigil logo" width="88" height="88">
+# Vigil
 
-  <h1>Vigil</h1>
+**Free, lightweight Windows security that stays out of your way — built for gamers who run cheats and for anyone who just wants a clean PC, with no subscription or nagging.**
 
-  <p>A clean, lightweight malware scanner for Windows 11, with every action under your control.</p>
+Vigil is an open-source (GPL-3.0) malware and cheat-loader scanner for Windows 11. It scans on-demand by default with zero background footprint, never installs a kernel driver, never blocks your downloads or game installs, and never deletes files permanently — every removal goes through a reversible Quarantine Vault.
 
-  <p>Version 1.1.0</p>
-</div>
+## What it does
 
-Vigil is built with Rust, Tauri v2, React, and TypeScript. It scans on demand by default. It installs no kernel driver and no background service, and it does not block installs or downloads or intercept network traffic.
+- **Cheat-aware verdicts:** Plain cheats and loaders get a calm **"Cheat, looks clean"** label (no red alerts or pop-ups). Loaders only escalate to **Suspicious** or **Harmful** (with the specific reason shown) when they exhibit harmful traits.
+- **Built-in Cheat Harm Check:** Specifically inspects binaries for Discord token theft, browser password/cookie DB access, exfiltration via Discord webhooks / Telegram bots / paste sites, RATs, crypto miners, clipboard wallet clippers, ransomware patterns, and unnecessary startup persistence.
+- **One-click "Allow & watch":** Mark a cheat allowed in one click with no confirmation spam. Optional passive **Sentry** mode learns its normal scope (your game folder and config) and only alerts — or quarantines if you opt in — if it reaches for passwords, tokens, wallets, or unusual network targets. Anti-cheat and game processes (e.g. War Thunder `aces.exe`, Easy Anti-Cheat, BattlEye, Vanguard) are never touched.
+- **Broad offline detection:** Ships with **543** GPL-3.0-compatible YARA rules (curated from YARA-Forge Core plus Vigil's cheat-harm rules), **15,000** active malware SHA-256 hashes, and **2,246** vulnerable BYOVD drivers from LOLDrivers — all scanned locally with manual, user-triggered updates and optional free hash-only VirusTotal / MalwareBazaar lookups.
+- **Packer-friendly scoring:** Packers like Themida, VMProtect, and UPX are scored **Low (Informational)** on their own unless harmful traits are also present.
+- **Forensic History, Family Tree & Remediation:** Per-detection timeline (Prefetch, Amcache, ShimCache, Event Logs, Path history via NTFS USN journal & Zone.Identifier), Family Tree drop/copy/persistence graph, Stop & Quarantine, Quarantine on reboot, tamper checks, and offline scan guidance (including bootable USB rescue scanner steps when Microsoft Defender isn't installed).
 
-## Features
+## Windows SmartScreen warning
 
-- **Scanning.** Run a Quick scan of common locations, a Full scan, or a Custom scan of any folder. Detection uses built-in and custom YARA-style rules and includes ZIP archives.
-- **Explained severity.** Each detection's severity is based on signature confidence, behavior, file location, and digital signature, with the reasoning shown.
-- **Classification.** Detections are labeled Malicious, Cheat Loader, or Obfuscated/Packed (such as Themida), each with a confidence level.
-- **Family Tree.** See the processes a detection launched, the files it dropped, copies of itself, embedded payloads, and related startup entries.
-- **History & Path history.** Read-only per-detection timeline from Windows Prefetch, Amcache, ShimCache, Event Logs, shortcuts, and sensitive-file access correlation, plus a path journey from the NTFS USN change journal, download origin (Zone.Identifier), and Volume Shadow Copies.
-- **Reversible quarantine.** Vigil never deletes files. Removing a detection moves it to quarantine, and you can restore a single file or an entire family with integrity checks. Use **Stop & Quarantine** for running threats (protected system, PPL, and anti-cheat processes are never terminated) or **Quarantine on Reboot** for locked files.
-- **Deep checks.** Full and Custom scans can inspect memory for injected code, audit drivers against known vulnerable drivers, and review startup entries.
-- **Optional Sentry.** Off by default, Sentry watches files you marked safe and new downloads, and sends quiet notifications. Turn on **Guard Everything** to also watch for suspicious access to private data, remote-access tools, keylogging, and screen capture. Sentry only alerts unless you enable auto-quarantine.
-- **Scheduling and reports.** Schedule daily, weekly, or monthly scans, review your scan history, and export reports as HTML or PDF.
-- **Tamper alert & Offline scan guidance.** Verifies Vigil's own files at startup with a Credential Manager-keyed HMAC, alerts on unexpected previous shutdowns, checks for rootkit cross-view indicators, and guides you through Microsoft Defender Offline when needed.
-- **Online hash lookup.** Optionally look up a file's hash on [VirusTotal](https://www.virustotal.com/) or [MalwareBazaar](https://bazaar.abuse.ch/) using your own free API key.
+Vigil isn't code-signed yet. It's a small personal project, and code-signing certificates cost money, so signing will come later if the project grows. Because of that, Windows SmartScreen may show **"Windows protected your PC"** the first time you run it. Click **More info**, then **Run anyway**. You can verify your download against the `SHA256SUMS.txt` file on each release, and the full source code is here to review or build yourself.
 
-## Privacy
+## Building from source
 
-Vigil collects no telemetry. The only file information sent online is a file's hash, and only when you add your own VirusTotal or MalwareBazaar key and request a lookup. Files themselves are never uploaded. Scans work fully offline. You can also choose to download an updated driver list from LOLDrivers.
+Requires Node.js 20+, Rust (1.92+), and the Tauri v2 prerequisites on Windows 11.
 
-## Using Vigil
-
-Start a scan from the **Dashboard**, then review findings in **Threats** and **Classification**. You can inspect the resources each detection can access and has accessed, move it to quarantine, or mark it safe. Vigil rechecks files marked safe on later scans and flags any changes.
-
-Add optional API keys, custom rule folders, and safe-file settings from the Settings drawer. All Sentry settings are in the **Sentry** tab.
-
-## Build on Windows 11
-
-Requirements:
-
-- Rust 1.92 or later (stable)
-- Node.js 20 or later
-- Visual Studio C++ Build Tools
-- Microsoft Edge WebView2
-
-```powershell
-git clone https://github.com/aprilsmeeow/vigil.git
-cd vigil
+```bash
 npm install
 npm run tauri build
 ```
 
-The installer is created in `target/release/bundle/`. To run the app during development, use `npm run tauri dev`.
+## Privacy & License
 
-**Sentry needs admin for behavior monitoring.** Enable Sentry, then use **Relaunch as Admin** in the Sentry tab to monitor behavior or use Guard Everything.
-
-API keys are optional. If you add a VirusTotal or MalwareBazaar key, Vigil keeps it in Windows Credential Manager instead of a plain settings file.
-
-## Windows SmartScreen warning
-
-Vigil isn't code-signed yet. It's a small personal project, and code-signing certificates cost money, so signing will come later if the project grows. Because of that, Windows SmartScreen may show "Windows protected your PC" the first time you run it. Click **More info**, then **Run anyway**. You can verify your download against the SHA-256 checksums in the release, and the full source is available to review and build yourself.
-
-## Project structure
-
-- `src/` and `public/`: the React and TypeScript interface and its assets
-- `scanner-core/`: the Rust scanning, monitoring, and quarantine engine
-- `src-tauri/`: the Tauri desktop application
-
-## License
-
-Vigil is free software, licensed under the GNU General Public License v3.0 or later ([GPL-3.0](LICENSE)).
+- **Privacy:** Vigil collects no telemetry. All scans, YARA rules, hash lists, and driver checks run 100% offline. Network requests happen only when you click a hash lookup or a manual database update. API keys are stored in Windows Credential Manager.
+- **License:** [GNU General Public License v3.0 or later](LICENSE). Third-party dataset attributions and licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

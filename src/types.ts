@@ -1,5 +1,14 @@
 export type ClassificationKind = "malicious" | "cheat_loader" | "obfuscated_packed";
 export type SeverityLevel = "low" | "medium" | "high" | "critical";
+
+export type ThreatVerdict = "clean_cheat" | "informational" | "suspicious" | "harmful";
+
+export interface CheatHarmReason {
+  category: string;
+  summary: string;
+  evidence: string;
+  severity: "harmful" | "suspicious" | string;
+}
 export type ScanStatus = "completed" | "cancelled";
 export type ScanMode = "quick" | "full" | "custom";
 export type SignatureStatus = "trusted" | "signed_unverified" | "unsigned" | "invalid" | "not_applicable";
@@ -84,6 +93,9 @@ export interface Detection {
   safe_file_diffs?: SafeFileFieldDiff[];
   behavior_info?: BehaviorViolationInfo | null;
   lineage?: LineageGraph | null;
+  verdict?: ThreatVerdict;
+  verdict_label?: string;
+  harm_reasons?: CheatHarmReason[];
 }
 
 export interface LineageNode {
@@ -349,6 +361,9 @@ export interface YaraStatusReport {
   loaded_rules: YaraRuleSummary[];
   errors: YaraLoadError[];
   supported_subset: string;
+  bundled_rule_count?: number;
+  user_rule_count?: number;
+  skipped_bundled_count?: number;
 }
 
 export interface ScanSchedule {
@@ -612,6 +627,7 @@ export interface DefenderStatus {
   realtime_enabled?: boolean | null;
   service_enabled?: boolean | null;
   disabled_warning?: string | null;
+  not_installed_note?: string | null;
 }
 
 export interface TamperFinding {
@@ -634,9 +650,23 @@ export interface RootkitIndicator {
   detail: string;
 }
 
+export interface RescueScannerOption {
+  name: string;
+  url: string;
+  note: string;
+}
+
 export interface RootkitAssessment {
   should_show_guidance: boolean;
   indicators: RootkitIndicator[];
   summary: string;
   manual_steps: string[];
+  defender_available?: boolean;
+  rescue_scanners?: RescueScannerOption[];
+}
+
+export interface MalwareHashStatus {
+  source: string;
+  updated_at: string;
+  entry_count: number;
 }
