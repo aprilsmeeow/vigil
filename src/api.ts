@@ -24,6 +24,12 @@ import type {
   ToastRecord,
   WatchStatus,
   YaraStatusReport,
+  DetectionHistory,
+  RunningProcessInfo,
+  StopAndQuarantineResult,
+  PendingRebootEntry,
+  StartupIntegrityStatus,
+  RootkitAssessment,
 } from "./types";
 
 export function isTauriRuntime(): boolean {
@@ -478,4 +484,117 @@ export async function simulateSentryGuard(): Promise<{
   watch_status: WatchStatus;
 }> {
   return previewFetch("/api/sentry/simulate-guard", previewJson({}));
+}
+
+export async function getDetectionHistory(
+  filePath: string,
+  sha256: string
+): Promise<DetectionHistory> {
+  if (!isTauriRuntime()) {
+    return previewFetch<DetectionHistory>(
+      "/api/forensics/history",
+      previewJson({ file_path: filePath, sha256 })
+    );
+  }
+  return invoke<DetectionHistory>("get_detection_history", { filePath, sha256 });
+}
+
+export async function getRunningProcessesForFile(
+  filePath: string
+): Promise<RunningProcessInfo[]> {
+  if (!isTauriRuntime()) {
+    return previewFetch<RunningProcessInfo[]>(
+      "/api/remediation/processes",
+      previewJson({ file_path: filePath })
+    );
+  }
+  return invoke<RunningProcessInfo[]>("get_running_processes_for_file", { filePath });
+}
+
+export async function stopAndQuarantine(params: {
+  filePath: string;
+  classificationLabel: string;
+  severity: SeverityLevel;
+  description: string;
+}): Promise<StopAndQuarantineResult> {
+  if (!isTauriRuntime()) {
+    return previewFetch<StopAndQuarantineResult>(
+      "/api/remediation/stop-quarantine",
+      previewJson({
+        file_path: params.filePath,
+        classification_label: params.classificationLabel,
+        severity: params.severity,
+        description: params.description,
+      })
+    );
+  }
+  return invoke<StopAndQuarantineResult>("stop_and_quarantine", params);
+}
+
+export async function scheduleQuarantineOnReboot(params: {
+  filePath: string;
+  classificationLabel: string;
+  severity: SeverityLevel;
+  description: string;
+}): Promise<PendingRebootEntry> {
+  if (!isTauriRuntime()) {
+    return previewFetch<PendingRebootEntry>(
+      "/api/remediation/schedule-reboot",
+      previewJson({
+        file_path: params.filePath,
+        classification_label: params.classificationLabel,
+        severity: params.severity,
+        description: params.description,
+      })
+    );
+  }
+  return invoke<PendingRebootEntry>("schedule_quarantine_on_reboot", params);
+}
+
+export async function listPendingRebootQuarantines(): Promise<PendingRebootEntry[]> {
+  if (!isTauriRuntime()) {
+    return previewFetch<PendingRebootEntry[]>("/api/remediation/pending-reboot");
+  }
+  return invoke<PendingRebootEntry[]>("list_pending_reboot_quarantines");
+}
+
+export async function cancelPendingRebootQuarantine(id: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const res = await previewFetch<{ cancelled: boolean }>(
+      "/api/remediation/cancel-reboot",
+      previewJson({ id })
+    );
+    return res.cancelled;
+  }
+  return invoke<boolean>("cancel_pending_reboot_quarantine", { id });
+}
+
+export async function getStartupIntegrity(): Promise<StartupIntegrityStatus> {
+  if (!isTauriRuntime()) {
+    return previewFetch<StartupIntegrityStatus>("/api/integrity/status");
+  }
+  return invoke<StartupIntegrityStatus>("get_startup_integrity");
+}
+
+export async function getRootkitAssessment(
+  vulnerableDrivers: string[]
+): Promise<RootkitAssessment> {
+  if (!isTauriRuntime()) {
+    return previewFetch<RootkitAssessment>(
+      "/api/integrity/rootkit-assessment",
+      previewJson({ vulnerable_drivers: vulnerableDrivers })
+    );
+  }
+  return invoke<RootkitAssessment>("get_rootkit_assessment", { vulnerableDrivers });
+}
+
+export async function runDefenderOfflineScan(): Promise<string> {
+  if (!isTauriRuntime()) {
+    const res = await previewFetch<{ message: string }>(
+      "/api/integrity/defender-offline",
+      previewJson({})
+    );
+    return res.message;
+  }
+  return invoke<string>("run_defender_offline_scan");
 }

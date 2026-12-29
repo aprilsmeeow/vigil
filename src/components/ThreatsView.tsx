@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { createPortal } from "react-dom";
 import { Collapse, DUR, prefersReducedMotion, usePresence, useRetained } from "../motion";
 import {
   Trash2,
@@ -13,9 +14,22 @@ import {
   Cpu,
   HardDriveDownload,
   Activity,
+  OctagonX,
+  RotateCw,
+  X,
 } from "lucide-react";
-import type { AuthenticodeInfo, Detection, QuarantineEntry, ScanRecord } from "../types";
+import type {
+  AuthenticodeInfo,
+  Detection,
+  PendingRebootEntry,
+  QuarantineEntry,
+  RunningProcessInfo,
+  ScanRecord,
+  StopAndQuarantineResult,
+} from "../types";
+import { getRunningProcessesForFile } from "../api";
 import { FamilyTree } from "./FamilyTree";
+import { DetectionHistoryCard } from "./DetectionHistoryCard";
 
 interface ThreatsViewProps {
   activeScan: ScanRecord | null;
@@ -28,6 +42,10 @@ interface ThreatsViewProps {
   onInspectResources: (detection: Detection) => void;
   onQuarantineFamily: (detection: Detection, relatedPaths: string[]) => Promise<void>;
   onRestoreFamily: (familyGroupId: string) => Promise<number>;
+  pendingRebootItems: PendingRebootEntry[];
+  onStopAndQuarantine: (detection: Detection) => Promise<StopAndQuarantineResult>;
+  onScheduleRebootQuarantine: (detection: Detection) => Promise<PendingRebootEntry>;
+  onCancelPendingReboot: (id: string) => Promise<void>;
 }
 
 function classificationLabel(det: Detection): string {
@@ -77,10 +95,19 @@ export function ThreatsView({
   onInspectResources,
   onQuarantineFamily,
   onRestoreFamily,
+  pendingRebootItems,
+  onStopAndQuarantine,
+  onScheduleRebootQuarantine,
+  onCancelPendingReboot,
 }: ThreatsViewProps) {
   const [tab, setTab] = useState<"detections" | "quarantine">("detections");
   const [confirmDet, setConfirmDet] = useState<Detection | null>(null);
   const [safeModalDet, setSafeModalDet] = useState<Detection | null>(null);
+  const [stopModalDet, setStopModalDet] = useState<Detection | null>(null);
+  const [stopProcs, setStopProcs] = useState<RunningProcessInfo[]>([]);
+  const [stopLoading, setStopLoading] = useState(false);
+  const [stopStillLocked, setStopStillLocked] = useState(false);
+  const [stopModalMsg, setStopModalMsg] = useState<string | null>(null);
   const [safeIncludePath, setSafeIncludePath] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
@@ -91,6 +118,28 @@ export function ThreatsView({
   const confirmShown = useRetained(confirmDet);
   const safePresence = usePresence(safeModalDet !== null, DUR.med);
   const safeShown = useRetained(safeModalDet);
+  const stopPresence = usePresence(stopModalDet !== null, DUR.med);
+  const stopShown = useRetained(stopModalDet);
+
+  const openStopModal = async (det: Detection) => {
+    setStopModalDet(det);
+    setStopProcs([]);
+    setStopStillLocked(false);
+    setStopModalMsg(null);
+    setStopLoading(true);
+    try {
+      const list = await getRunningProcessesForFile(det.file_path);
+      setStopProcs(list);
+    } catch (err) {
+      setStopModalMsg(String(err));
+    } finally {
+      setStopLoading(false);
+    }
+  };
+
+  const pendingByPath = new Map(
+    pendingRebootItems.map((p) => [p.original_path.replace(/\//g, "\\").toLowerCase(), p])
+  );
 
   const animateOut = (id: string) =>
     new Promise<void>((resolve) => {
@@ -211,7 +260,7 @@ export function ThreatsView({
             onClick={() => setTab("quarantine")}
           >
             <Archive size={15} />
-            <span>Quarantine Vault ({quarantinedItems.length})</span>
+            <span>Quarantine Vault ({quarantinedItems.length + pendingRebootItems.length})</span>
           </button>
         </div>
       </div>
@@ -293,6 +342,12 @@ export function ThreatsView({
                       {det.quarantined && (
                         <span className="badge badge-quarantined">Quarantined</span>
                       )}
+                      {pendingByPath.has(det.file_path.replace(/\//g, "\\").toLowerCase()) && (
+                        <span className="badge badge-medium">
+                          <RotateCw size={11} style={{ marginRight: 4 }} />
+                          Pending reboot
+                        </span>
+                      )}
                     </div>
 
                     <div className="threat-actions">
@@ -312,6 +367,17 @@ export function ThreatsView({
                         <ShieldCheck size={14} />
                         <span>{det.allowlisted ? "Safe" : "Mark Safe"}</span>
                       </button>
+                      {!det.memory_info && !det.quarantined && (
+                        <button
+                          className="btn btn-secondary btn-sm"
+                          disabled={busyId === det.id}
+                          onClick={() => void openStopModal(det)}
+                          title="Stop running processes for this file and move to Quarantine (or schedule on reboot if locked)"
+                        >
+                          <OctagonX size={14} />
+                          <span>Stop &amp; Quarantine</span>
+                        </button>
+                      )}
                       <button
                         className="btn btn-danger btn-sm"
                         disabled={det.quarantined || busyId === det.id}
@@ -405,6 +471,8 @@ export function ThreatsView({
                     }}
                   />
 
+                  {!det.memory_info && <DetectionHistoryCard detection={det} />}
+
                   <div className="threat-meta">
                     <div>
                       <span className="meta-label">Location:</span>{" "}
@@ -471,12 +539,58 @@ export function ThreatsView({
             )}
           </div>
         )
-      ) : quarantinedItems.length === 0 ? (
+      ) : quarantinedItems.length === 0 && pendingRebootItems.length === 0 ? (
         <div className="card empty-state">
           Quarantine Vault is empty. Clicking <strong>Delete</strong> on a detection safely moves it here with a restore path.
         </div>
       ) : (
         <div className="threat-list">
+          {pendingRebootItems.length > 0 && (
+            <div className="card pending-reboot-section">
+              <div className="indicator-heading" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <RotateCw size={14} />
+                <span>Pending Reboot Quarantine ({pendingRebootItems.length})</span>
+              </div>
+              <p className="muted-sm" style={{ margin: "4px 0 10px" }}>
+                Windows will move these locked files before they load on the next restart. Vigil finishes neutralizing them into the reversible Quarantine Vault on next launch.
+              </p>
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {pendingRebootItems.map((p) => (
+                  <div key={p.id} className="pending-reboot-row">
+                    <div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span className="badge badge-medium">Pending reboot</span>
+                        <strong>{p.file_name}</strong>
+                        <span className={`badge badge-${p.severity}`}>{p.severity.toUpperCase()}</span>
+                      </div>
+                      <div className="mono-inline" style={{ fontSize: 11, marginTop: 4, color: "var(--text-secondary)" }}>
+                        {p.original_path}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={busyId === p.id}
+                      onClick={async () => {
+                        setBusyId(p.id);
+                        try {
+                          await onCancelPendingReboot(p.id);
+                          setFeedback(`Cancelled pending reboot quarantine for "${p.file_name}".`);
+                        } catch (err) {
+                          setFeedback(`Cancel failed: ${String(err)}`);
+                        } finally {
+                          setBusyId(null);
+                        }
+                      }}
+                    >
+                      <X size={13} />
+                      <span>Cancel</span>
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
           {quarantinedItems.map((item) => (
             <article key={item.id} className={leavingIds[item.id] ? "card quarantine-card is-leaving" : "card quarantine-card"}>
               <div className="threat-top">
@@ -599,6 +713,139 @@ export function ThreatsView({
             </div>
           </div>
         </div>
+      )}
+
+      {stopPresence.mounted && stopShown && createPortal(
+        <div
+          className={`modal-backdrop ${stopPresence.shown ? "is-open" : ""}`}
+          onClick={() => !busyId && setStopModalDet(null)}
+        >
+          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+            <h3>Stop &amp; Quarantine "{stopShown.file_name}"</h3>
+            <p className="muted-sm" style={{ marginTop: 4 }}>
+              Vigil will only end the processes listed below after you confirm, then move the file
+              into the reversible Quarantine Vault. System, PPL, anti-cheat, and protected game
+              processes are never terminated.
+            </p>
+
+            {stopLoading ? (
+              <div className="history-muted" style={{ margin: "12px 0" }}>
+                Checking running processes for this file…
+              </div>
+            ) : stopProcs.length === 0 ? (
+              <div className="history-info-note" style={{ margin: "12px 0" }}>
+                <span>
+                  No running processes matched this executable path right now. You can quarantine it
+                  directly or schedule Quarantine on reboot if Windows keeps it locked.
+                </span>
+              </div>
+            ) : (
+              <div className="stop-proc-list">
+                {stopProcs.map((p) => (
+                  <div key={p.pid} className="stop-proc-row">
+                    <div>
+                      <strong>{p.name}</strong>{" "}
+                      <span className="mono-inline" style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                        PID {p.pid}
+                      </span>
+                      <div className="mono-inline" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                        {p.exe_path}
+                      </div>
+                    </div>
+                    {p.protected_reason ? (
+                      <span className="badge badge-critical" title={p.protected_reason}>
+                        Protected
+                      </span>
+                    ) : (
+                      <span className="badge badge-high">Will stop</span>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {stopProcs.some((p) => p.protected_reason) && (
+              <div className="history-error" style={{ marginTop: 8 }}>
+                Blocked:{" "}
+                {stopProcs
+                  .filter((p) => p.protected_reason)
+                  .map((p) => `${p.name}: ${p.protected_reason}`)
+                  .join("; ")}
+              </div>
+            )}
+
+            {stopModalMsg && (
+              <div className="history-info-note" style={{ marginTop: 8 }}>
+                <span>{stopModalMsg}</span>
+              </div>
+            )}
+
+            <div className="modal-actions" style={{ flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busyId === stopShown.id}
+                onClick={() => setStopModalDet(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={busyId === stopShown.id}
+                onClick={async () => {
+                  setBusyId(stopShown.id);
+                  try {
+                    await onScheduleRebootQuarantine(stopShown);
+                    setFeedback(
+                      `Scheduled "${stopShown.file_name}" for Quarantine on reboot. You can cancel it anytime from Quarantine Vault.`
+                    );
+                    setStopModalDet(null);
+                  } catch (err) {
+                    setStopModalMsg(String(err));
+                  } finally {
+                    setBusyId(null);
+                  }
+                }}
+              >
+                <RotateCw size={13} />
+                <span>{stopStillLocked ? "Schedule Quarantine on Reboot" : "Quarantine on Reboot"}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-danger"
+                disabled={
+                  busyId === stopShown.id ||
+                  stopLoading ||
+                  stopProcs.some((p) => Boolean(p.protected_reason))
+                }
+                onClick={async () => {
+                  setBusyId(stopShown.id);
+                  setStopModalMsg(null);
+                  try {
+                    const res = await onStopAndQuarantine(stopShown);
+                    if (res.quarantined_entry) {
+                      setFeedback(res.message);
+                      setStopModalDet(null);
+                    } else if (res.still_locked) {
+                      setStopStillLocked(true);
+                      setStopModalMsg(res.message);
+                    } else {
+                      setStopModalMsg(res.message);
+                    }
+                  } catch (err) {
+                    setStopModalMsg(String(err));
+                  } finally {
+                    setBusyId(null);
+                  }
+                }}
+              >
+                {busyId === stopShown.id ? "Working…" : "Confirm Stop & Quarantine"}
+              </button>
+            </div>
+          </div>
+        </div>,
+        document.body
       )}
     </div>
   );

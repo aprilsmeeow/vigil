@@ -501,3 +501,142 @@ export interface EtwStatus {
   last_error?: string | null;
   dropped_events?: number;
 }
+
+export interface TimelineEntry {
+  timestamp?: string | null;
+  title: string;
+  detail: string;
+  source: string;
+  confidence: "high" | "medium" | "low" | "correlation" | string;
+  category: string;
+  note?: string | null;
+}
+
+export interface ForensicSourceStatus {
+  source: string;
+  status: "ok" | "admin_required" | "not_found" | "not_available" | "error" | string;
+  count: number;
+  note: string;
+}
+
+export interface DownloadOrigin {
+  zone_id?: number | null;
+  zone_label: string;
+  host_url?: string | null;
+  referrer_url?: string | null;
+}
+
+export interface PathStep {
+  kind: string;
+  timestamp?: string | null;
+  path: string;
+  detail: string;
+  source: string;
+}
+
+export interface ShadowCopyMatch {
+  shadow_path: string;
+  volume_label: string;
+  created_at?: string | null;
+  file_size: number;
+  sha256_match?: boolean | null;
+}
+
+export interface SameFileMatch {
+  path: string;
+  match_kind: string;
+  detail: string;
+}
+
+export interface PathHistory {
+  steps: PathStep[];
+  download_origin?: DownloadOrigin | null;
+  shadow_copies: ShadowCopyMatch[];
+  same_file_matches: SameFileMatch[];
+  journal_window_note: string;
+}
+
+export interface SrumNetworkSummary {
+  bytes_sent: number;
+  bytes_received: number;
+  window_days: number;
+  note: string;
+}
+
+export interface DetectionHistory {
+  file_path: string;
+  file_name: string;
+  sha256: string;
+  collected_at: string;
+  is_elevated: boolean;
+  entries: TimelineEntry[];
+  sources: ForensicSourceStatus[];
+  path_history: PathHistory;
+  srum_network?: SrumNetworkSummary | null;
+  admin_required_note?: string | null;
+}
+
+export interface RunningProcessInfo {
+  pid: number;
+  name: string;
+  exe_path: string;
+  protected_reason?: string | null;
+}
+
+export interface StopAndQuarantineResult {
+  terminated_pids: number[];
+  quarantined_entry?: QuarantineEntry | null;
+  still_locked: boolean;
+  blocked_reason?: string | null;
+  message: string;
+}
+
+export interface PendingRebootEntry {
+  id: string;
+  original_path: string;
+  file_name: string;
+  staged_path: string;
+  original_sha256: string;
+  file_size: number;
+  classification_label: string;
+  severity: SeverityLevel;
+  description: string;
+  scheduled_at: string;
+  status: string;
+  note?: string | null;
+}
+
+export interface DefenderStatus {
+  available: boolean;
+  antivirus_enabled?: boolean | null;
+  realtime_enabled?: boolean | null;
+  service_enabled?: boolean | null;
+  disabled_warning?: string | null;
+}
+
+export interface TamperFinding {
+  file: string;
+  detail: string;
+}
+
+export interface StartupIntegrityStatus {
+  checked_at: string;
+  integrity_ok: boolean;
+  tamper_findings: TamperFinding[];
+  unexpected_shutdown: boolean;
+  unexpected_shutdown_message?: string | null;
+  defender: DefenderStatus;
+}
+
+export interface RootkitIndicator {
+  kind: string;
+  summary: string;
+  detail: string;
+}
+
+export interface RootkitAssessment {
+  should_show_guidance: boolean;
+  indicators: RootkitIndicator[];
+  summary: string;
+  manual_steps: string[];
+}

@@ -31,6 +31,12 @@ import {
   restoreQuarantined,
   startScan,
   toggleScheduleTask,
+  stopAndQuarantine,
+  scheduleQuarantineOnReboot,
+  listPendingRebootQuarantines,
+  cancelPendingRebootQuarantine,
+  getStartupIntegrity,
+  getRootkitAssessment,
 } from "./api";
 import { sentryController, useSentry } from "./sentry";
 import type {
@@ -44,6 +50,9 @@ import type {
   ScheduleFrequency,
   StartupItem,
   ToastRecord,
+  PendingRebootEntry,
+  StartupIntegrityStatus,
+  RootkitAssessment,
 } from "./types";
 import { VigilLogo } from "./components/VigilLogo";
 import { SentryEye } from "./components/SentryEye";
@@ -56,6 +65,8 @@ import { ResourceAccessDrawer } from "./components/ResourceAccessDrawer";
 import { SettingsDrawer } from "./components/SettingsDrawer";
 import { ToastHost } from "./components/ToastHost";
 import { WatchView } from "./components/WatchView";
+import { TamperBanner } from "./components/TamperBanner";
+import { OfflineScanCard } from "./components/OfflineScanCard";
 
 type NavView = "dashboard" | "threats" | "watch" | "classification" | "scheduling" | "reports";
 
@@ -79,6 +90,9 @@ export function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [drawerDetection, setDrawerDetection] = useState<Detection | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [pendingRebootItems, setPendingRebootItems] = useState<PendingRebootEntry[]>([]);
+  const [startupIntegrity, setStartupIntegrity] = useState<StartupIntegrityStatus | null>(null);
+  const [rootkitAssessment, setRootkitAssessment] = useState<RootkitAssessment | null>(null);
   const sentry = useSentry();
   const sentryOn = sentry.enabled;
   const sentryPaused = sentry.paused;
@@ -86,16 +100,27 @@ export function App() {
   const refreshPersistence = async () => {
     try {
       void sentryController.refresh();
-      const [hist, vault, scheds, due] = await Promise.all([
+      const [hist, vault, scheds, due, pendingRb, integrity] = await Promise.all([
         getScanHistory(),
         listQuarantined(),
         listSchedules(),
         getDueSchedules(),
+        listPendingRebootQuarantines().catch(() => []),
+        getStartupIntegrity().catch(() => null),
       ]);
       setHistory(hist);
       setQuarantinedItems(vault);
       setSchedules(scheds);
       setDueSchedules(due);
+      setPendingRebootItems(pendingRb);
+      if (integrity) setStartupIntegrity(integrity);
+      const latestVulnDrivers =
+        hist[0]?.driver_audit
+          ?.filter((d) => d.is_loaded && d.is_loldriver)
+          .map((d) => d.name) ?? [];
+    getRootkitAssessment(latestVulnDrivers)
+      .then(setRootkitAssessment)
+      .catch(() => {});
       setSelectedScanId((prev) => prev ?? hist[0]?.id ?? null);
     } catch (err) {
       setErrorMessage(String(err));
@@ -303,6 +328,48 @@ export function App() {
     await launchScan(m, s.custom_path ?? undefined, s.id);
   };
 
+
+  const handleStopAndQuarantine = async (det: Detection) => {
+    const label =
+      det.classification.kind === "malicious"
+        ? "Malicious"
+        : det.classification.kind === "cheat_loader"
+          ? "Cheat Loader"
+          : "Obfuscated / Packed";
+    const res = await stopAndQuarantine({
+      filePath: det.file_path,
+      classificationLabel: label,
+      severity: det.severity,
+      description: det.description,
+    });
+    if (res.quarantined_entry) {
+      await refreshPersistence();
+    }
+    return res;
+  };
+
+  const handleScheduleRebootQuarantine = async (det: Detection) => {
+    const label =
+      det.classification.kind === "malicious"
+        ? "Malicious"
+        : det.classification.kind === "cheat_loader"
+          ? "Cheat Loader"
+          : "Obfuscated / Packed";
+    const entry = await scheduleQuarantineOnReboot({
+      filePath: det.file_path,
+      classificationLabel: label,
+      severity: det.severity,
+      description: det.description,
+    });
+    await refreshPersistence();
+    return entry;
+  };
+
+  const handleCancelPendingReboot = async (id: string) => {
+    await cancelPendingRebootQuarantine(id);
+    await refreshPersistence();
+  };
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -403,7 +470,12 @@ export function App() {
       </aside>
 
       <main className="main-content">
+        <TamperBanner status={startupIntegrity} />
         <div className="view-anim" key={view}>
+        {view === "dashboard" && rootkitAssessment?.should_show_guidance && (
+          <OfflineScanCard assessment={rootkitAssessment} />
+        )}
+
         {view === "dashboard" && (
           <DashboardView
             scanMode={scanMode}
@@ -446,6 +518,10 @@ export function App() {
             onInspectResources={setDrawerDetection}
             onQuarantineFamily={handleQuarantineFamily}
             onRestoreFamily={handleRestoreFamily}
+            pendingRebootItems={pendingRebootItems}
+            onStopAndQuarantine={handleStopAndQuarantine}
+            onScheduleRebootQuarantine={handleScheduleRebootQuarantine}
+            onCancelPendingReboot={handleCancelPendingReboot}
           />
         )}
 
