@@ -708,7 +708,7 @@ export async function allowAndWatchDetection(params: {
 // Browser preview keeps a simulated admin mode in memory.
 const previewAdmin: import("./types").AdminModeStatus = {
   supported: true, state: "off", elevated: false, copy_version: null,
-  current_version: "1.2.6", prompt_refresh: false, error: null,
+  current_version: "1.2.7", prompt_refresh: false, error: null,
 };
 
 export async function getAdminMode(): Promise<import("./types").AdminModeStatus> {
@@ -757,7 +757,7 @@ export async function deleteQuarantinedPermanently(id: string, includeFamily: bo
 
 export async function checkForUpdates(): Promise<import("./types").UpdateCheck> {
   if (!isTauriRuntime()) {
-    return { current_version: "1.2.6", latest_version: "1.2.6", update_available: false, release_url: "", notes_excerpt: "", checksum_available: false, setup_name: null };
+    return { current_version: "1.2.7", latest_version: "1.2.7", update_available: false, release_url: "", notes_excerpt: "", checksum_available: false, setup_name: null };
   }
   return tauriInvoke("check_for_updates");
 }

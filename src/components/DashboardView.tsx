@@ -131,10 +131,10 @@ export function DashboardView({
           <h1 className="view-title">Dashboard</h1>
           <p className="view-subtitle">
             {sentryEnabled && !sentryPaused
-              ? "Windows 11 25H2 · Sentry active (observe-only) — no install blocking, no auto-delete."
+              ? "Windows 11 · Sentry active (observe-only) — no install blocking, no auto-delete."
               : sentryEnabled && sentryPaused
-              ? "Windows 11 25H2 · Sentry paused — on-demand scans active, no auto-delete."
-              : "On-demand inspection for Windows 11 25H2 · Sentry off — zero background footprint, no install blocking, no auto-delete."}
+              ? "Windows 11 · Sentry paused — on-demand scans active, no auto-delete."
+              : "On-demand inspection for Windows 11 · Sentry off — zero background footprint, no install blocking, no auto-delete."}
           </p>
         </div>
         <div className={sentryEnabled && !sentryPaused ? "guarantee-pill watch-pill-on" : sentryEnabled ? "guarantee-pill" : "guarantee-pill sentry-pill-off"}>

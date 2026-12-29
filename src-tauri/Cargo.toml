@@ -3,7 +3,7 @@ name = "vigil"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Vigil — Windows 11 25H2 malware, cheat-loader, and obfuscation scanner (on-demand by default; optional passive Sentry mode)"
+description = "Vigil — Windows 11 malware, cheat-loader, and obfuscation scanner (on-demand by default; optional passive Sentry mode)"
 
 [lib]
 name = "vigil_lib"
