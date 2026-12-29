@@ -83,6 +83,7 @@ pub struct YaraEngine {
     pub bundled_rule_count: usize,
     pub user_rule_count: usize,
     pub skipped_bundled_count: usize,
+    index: std::sync::OnceLock<std::sync::Arc<MatchIndex>>,
 }
 
 impl YaraEngine {
@@ -95,6 +96,7 @@ impl YaraEngine {
             bundled_rule_count: 0,
             user_rule_count: 0,
             skipped_bundled_count: 0,
+            index: std::sync::OnceLock::new(),
         };
         engine.append_user_folders(folders);
         engine
@@ -136,7 +138,11 @@ impl YaraEngine {
         static BUNDLED: std::sync::OnceLock<YaraEngine> = std::sync::OnceLock::new();
         let mut engine = BUNDLED.get_or_init(Self::parse_bundled).clone();
         engine.folders = folders.to_vec();
-        engine.append_user_folders(folders);
+        if !folders.is_empty() {
+            engine.append_user_folders(folders);
+            engine.index = std::sync::OnceLock::new();
+        }
+        engine.match_index();
         engine
     }
 
@@ -148,6 +154,7 @@ impl YaraEngine {
             bundled_rule_count: 0,
             user_rule_count: 0,
             skipped_bundled_count: 0,
+            index: std::sync::OnceLock::new(),
         };
 
         let cheat_src = gunzip_to_string(BUNDLED_CHEAT_HARM_YAR_GZ);
@@ -238,7 +245,68 @@ impl YaraEngine {
         }
     }
 
+    fn match_index(&self) -> &MatchIndex {
+        self.index
+            .get_or_init(|| std::sync::Arc::new(MatchIndex::build(&self.rules)))
+    }
+
+    /// Find every rule matching data. All literal strings are searched in a single
+    /// Aho-Corasick pass; results are identical to evaluating each rule separately.
     pub fn scan_bytes(&self, data: &[u8]) -> Vec<YaraMatch> {
+        let idx = self.match_index();
+        let ac = match &idx.ac {
+            Some(ac) if idx.rule_offsets.len() == self.rules.len() => ac,
+            _ => return self.scan_bytes_naive(data),
+        };
+        let is_mz = data.len() >= 2 && data[0] == b'M' && data[1] == b'Z';
+        let file_len = data.len() as u64;
+        let eligible = |r: &YaraRule| {
+            !(r.requires_mz_header && !is_mz) && !r.max_filesize.map(|m| file_len >= m).unwrap_or(false)
+        };
+
+        let mut found = vec![false; idx.total_strings];
+        let mut touched = vec![false; self.rules.len()];
+        for m in ac.find_overlapping_iter(data) {
+            for atom in &idx.atoms[m.pattern().as_usize()] {
+                let slot = idx.rule_offsets[atom.rule] + atom.string;
+                if found[slot] {
+                    continue;
+                }
+                let rule = &self.rules[atom.rule];
+                if eligible(rule) && atom.verify(&rule.strings[atom.string].1, data, m.start()) {
+                    found[slot] = true;
+                    touched[atom.rule] = true;
+                }
+            }
+        }
+
+        let mut hits = Vec::new();
+        let mut lossy: Option<Cow<'_, str>> = None;
+        for (ri, rule) in self.rules.iter().enumerate() {
+            if !touched[ri] && !idx.always[ri] {
+                continue;
+            }
+            if !eligible(rule) {
+                continue;
+            }
+            if rule.has_regex && lossy.is_none() {
+                lossy = Some(String::from_utf8_lossy(data));
+            }
+            let base = idx.rule_offsets[ri];
+            let hit = rule.evaluate_with(data, |si, pat| match pat {
+                YaraPattern::Regex(re) => lossy.as_deref().map(|t| re.is_match(t)).unwrap_or(false),
+                YaraPattern::Hex(seq) if seq.iter().all(|b| b.is_none()) => contains_hex_pattern(data, seq),
+                _ => found[base + si],
+            });
+            if let Some(h) = hit {
+                hits.push(h);
+            }
+        }
+        hits
+    }
+
+    /// Reference implementation: evaluates every rule independently.
+    fn scan_bytes_naive(&self, data: &[u8]) -> Vec<YaraMatch> {
         let mut hits = Vec::new();
         let is_mz = data.len() >= 2 && data[0] == b'M' && data[1] == b'Z';
         let file_len = data.len() as u64;
@@ -534,11 +602,8 @@ fn parse_string_def(line: &str) -> Result<Option<(String, YaraPattern)>, String>
 
 impl YaraRule {
     fn evaluate(&self, data: &[u8], text_lossy: Option<&str>) -> Option<YaraMatch> {
-        let mut matches_map: HashMap<String, bool> = HashMap::with_capacity(self.strings.len());
-        let mut matched_names = Vec::new();
-
-        for (id, pat) in &self.strings {
-            let matched = match pat {
+        self.evaluate_with(data, |_, pat| {
+            match pat {
                 YaraPattern::Text {
                     raw,
                     raw_lower,
@@ -567,7 +632,16 @@ impl YaraRule {
                 }
                 YaraPattern::Hex(seq) => contains_hex_pattern(data, seq),
                 YaraPattern::Regex(re) => text_lossy.map(|t| re.is_match(t)).unwrap_or(false),
-            };
+            }
+        })
+    }
+
+    fn evaluate_with(&self, data: &[u8], mut test: impl FnMut(usize, &YaraPattern) -> bool) -> Option<YaraMatch> {
+        let mut matches_map: HashMap<String, bool> = HashMap::with_capacity(self.strings.len());
+        let mut matched_names = Vec::new();
+
+        for (si, (id, pat)) in self.strings.iter().enumerate() {
+            let matched = test(si, pat);
             matches_map.insert(id.clone(), matched);
             if matched {
                 matched_names.push(id.clone());
@@ -586,6 +660,148 @@ impl YaraRule {
             None
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum AtomKind {
+    Ascii,
+    Wide,
+    /// Offset of the fixed run inside a hex pattern.
+    Hex(usize),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Atom {
+    rule: usize,
+    string: usize,
+    kind: AtomKind,
+}
+
+impl Atom {
+    /// Confirm an occurrence reported by the case-insensitive automaton.
+    fn verify(&self, pat: &YaraPattern, data: &[u8], at: usize) -> bool {
+        let word_ok = |n: usize, fw: bool| {
+            !fw || ((at == 0 || !is_word_byte(data[at - 1]))
+                && (at + n == data.len() || !is_word_byte(data[at + n])))
+        };
+        match (pat, self.kind) {
+            (YaraPattern::Text { raw, nocase, fullword, .. }, AtomKind::Ascii) => {
+                let n = raw.len();
+                (*nocase || &data[at..at + n] == raw.as_bytes()) && word_ok(n, *fullword)
+            }
+            (YaraPattern::Text { wide_exact, nocase, .. }, AtomKind::Wide) => {
+                *nocase || &data[at..at + wide_exact.len()] == wide_exact.as_slice()
+            }
+            (YaraPattern::Hex(seq), AtomKind::Hex(off)) => {
+                let Some(start) = at.checked_sub(off) else { return false };
+                let Some(w) = data.get(start..start + seq.len()) else { return false };
+                w.iter().zip(seq).all(|(&b, p)| p.map(|e| e == b).unwrap_or(true))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Single-pass multi-pattern index over every rule's literal strings.
+#[derive(Debug)]
+struct MatchIndex {
+    ac: Option<aho_corasick::AhoCorasick>,
+    atoms: Vec<Vec<Atom>>,
+    rule_offsets: Vec<usize>,
+    total_strings: usize,
+    /// Rules that must be evaluated even when no indexed literal matched.
+    always: Vec<bool>,
+}
+
+impl MatchIndex {
+    fn build(rules: &[YaraRule]) -> Self {
+        let mut ids: HashMap<Vec<u8>, usize> = HashMap::new();
+        let mut pats: Vec<Vec<u8>> = Vec::new();
+        let mut atoms: Vec<Vec<Atom>> = Vec::new();
+        let mut add = |bytes: &[u8], atom: Atom| {
+            if bytes.is_empty() {
+                return;
+            }
+            let key = bytes.to_ascii_lowercase();
+            let id = *ids.entry(key.clone()).or_insert_with(|| {
+                pats.push(key);
+                atoms.push(Vec::new());
+                pats.len() - 1
+            });
+            atoms[id].push(atom);
+        };
+        let mut rule_offsets = Vec::with_capacity(rules.len());
+        let mut always = Vec::with_capacity(rules.len());
+        let mut total = 0;
+        for (ri, r) in rules.iter().enumerate() {
+            rule_offsets.push(total);
+            total += r.strings.len();
+            let mut direct = r.has_regex || may_match_without_strings(&r.condition, &r.strings);
+            for (si, (_, p)) in r.strings.iter().enumerate() {
+                let atom = |kind| Atom { rule: ri, string: si, kind };
+                match p {
+                    YaraPattern::Text { raw, wide_exact, ascii, wide, .. } => {
+                        if *ascii {
+                            add(raw.as_bytes(), atom(AtomKind::Ascii));
+                        }
+                        if *wide {
+                            add(wide_exact, atom(AtomKind::Wide));
+                        }
+                    }
+                    YaraPattern::Hex(seq) => {
+                        let (mut best, mut best_len, mut cur) = (0, 0, 0);
+                        for (i, b) in seq.iter().enumerate() {
+                            cur = if b.is_some() { cur + 1 } else { 0 };
+                            if cur > best_len {
+                                best_len = cur;
+                                best = i + 1 - cur;
+                            }
+                        }
+                        if best_len == 0 {
+                            direct = true;
+                        } else {
+                            let run: Vec<u8> = seq[best..best + best_len].iter().flatten().copied().collect();
+                            add(&run, atom(AtomKind::Hex(best)));
+                        }
+                    }
+                    YaraPattern::Regex(_) => {}
+                }
+            }
+            always.push(direct);
+        }
+        let ac = aho_corasick::AhoCorasick::builder()
+            .ascii_case_insensitive(true)
+            .build(&pats)
+            .ok();
+        Self { ac, atoms, rule_offsets, total_strings: total, always }
+    }
+}
+
+/// True unless the condition provably needs at least one matched string.
+/// Mirrors eval_condition, assuming every data-dependent leaf holds.
+fn may_match_without_strings(expr: &str, strings: &[(String, YaraPattern)]) -> bool {
+    let s = expr.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.starts_with('(') && s.ends_with(')') && is_balanced_outer_parens(s) {
+        return may_match_without_strings(&s[1..s.len() - 1], strings);
+    }
+    if let Some((l, r)) = split_top_level_kw(s, "or") {
+        return may_match_without_strings(l, strings) || may_match_without_strings(r, strings);
+    }
+    if let Some((l, r)) = split_top_level_kw(s, "and") {
+        return may_match_without_strings(l, strings) && may_match_without_strings(r, strings);
+    }
+    if s.starts_with("not ") {
+        return true;
+    }
+    let low = s.to_ascii_lowercase();
+    if low.starts_with("filesize") || low.starts_with("uint16(") || low.starts_with("uint32(") {
+        return true;
+    }
+    let none: HashMap<String, bool> = strings.iter().map(|(id, _)| (id.clone(), false)).collect();
+    eval_condition(s, &[], &none)
 }
 
 #[inline]
@@ -929,5 +1145,44 @@ mod tests {
         let hits = engine.scan_bytes(stealer_payload);
         assert!(hits.iter().any(|h| h.rule_name == "Vigil_Discord_Token_Stealer"));
         assert!(hits.iter().any(|h| h.rule_name == "Vigil_Discord_Webhook_Exfiltration"));
+    }
+
+    fn summary(h: Vec<YaraMatch>) -> Vec<(String, Vec<String>)> {
+        h.into_iter().map(|m| (m.rule_name, m.matched_strings)).collect()
+    }
+
+    #[test]
+    fn indexed_matching_equals_naive_matching() {
+        let engine = YaraEngine::load_with_bundled(&[]);
+        let mut total = 0;
+        // Build samples from the rules' own literals so many rules actually fire.
+        for chunk in engine.rules.chunks(60) {
+            let mut sample = b"MZ\x90\x00 ".to_vec();
+            for r in chunk {
+                for (i, (_, p)) in r.strings.iter().enumerate() {
+                    match p {
+                        YaraPattern::Text { raw, wide_exact, .. } => {
+                            if i % 3 == 0 { sample.extend(raw.to_ascii_uppercase().bytes()) }
+                            else if i % 3 == 1 { sample.extend(wide_exact) }
+                            else { sample.extend(raw.bytes()) }
+                        }
+                        YaraPattern::Hex(seq) => sample.extend(seq.iter().map(|b| b.unwrap_or(0x41))),
+                        YaraPattern::Regex(_) => {}
+                    }
+                    sample.push(b' ');
+                }
+            }
+            let fast = summary(engine.scan_bytes(&sample));
+            total += fast.len();
+            assert_eq!(fast, summary(engine.scan_bytes_naive(&sample)));
+        }
+        assert!(total > 20, "only {} hits", total);
+
+        let src = "rule a {\nstrings:\n$a = \"Word\" fullword\n$b = \"wide\" wide nocase\n$c = { ?? 41 ?? 42 }\n$d = /x[0-9]+/\ncondition:\nany of them\n}\nrule b {\nstrings:\n$a = \"zzz\"\ncondition:\nnot $a\n}\nrule c {\nstrings:\n$a = \"zzz\"\ncondition:\n$a or filesize < 1KB\n}\nrule d {\nstrings:\n$a = \"zzz\"\ncondition:\n0 of them\n}\n";
+        let mut custom = YaraEngine::default();
+        custom.rules = parse_yara_source(src, "t").unwrap();
+        for s in [&b"Word"[..], b"xWordx", b"word", b"W\0I\0D\0E\0", b"\x01A\x02B", b"x42", b"zzz", b""] {
+            assert_eq!(summary(custom.scan_bytes(s)), summary(custom.scan_bytes_naive(s)));
+        }
     }
 }

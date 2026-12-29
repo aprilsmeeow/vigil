@@ -331,7 +331,7 @@ pub fn run_startup_integrity_check(data_dir: &Path, app_version: &str) -> Startu
 pub fn check_defender_status() -> DefenderStatus {
     #[cfg(windows)]
     {
-        let out = crate::proc::hidden_command("powershell.exe")
+        let out = crate::proc::output_timeout(crate::proc::hidden_command("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -339,8 +339,7 @@ pub fn check_defender_status() -> DefenderStatus {
                 "Hidden",
                 "-Command",
                 "Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled,AMServiceEnabled | ConvertTo-Json -Compress",
-            ])
-            .output();
+            ]), std::time::Duration::from_secs(20));
         if let Ok(o) = out {
             if o.status.success() {
                 let txt = String::from_utf8_lossy(&o.stdout);

@@ -161,6 +161,16 @@ export interface ScanProgress {
   current_file: string;
   elapsed_ms: number;
   percent: number;
+  phase?: string;
+  files_discovered?: number;
+}
+
+export interface ScanSnapshot {
+  running: boolean;
+  scan_id: string | null;
+  progress: ScanProgress | null;
+  last_completed_id: string | null;
+  error: string | null;
 }
 
 export interface StartupItem {

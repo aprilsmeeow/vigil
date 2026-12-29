@@ -5,7 +5,9 @@
 //! processes must be created through hidden_command; a unit test enforces this.
 
 use std::ffi::OsStr;
-use std::process::Command;
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 /// Win32 CREATE_NO_WINDOW process creation flag.
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -15,6 +17,8 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     #[allow(unused_mut)]
     let mut cmd = Command::new(program);
+    // Never inherit stdin; callers that feed input override this explicitly.
+    cmd.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -23,9 +27,58 @@ pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     cmd
 }
 
+/// Like Command::output, but kills the child and returns an error after the timeout.
+pub fn output_timeout(cmd: &mut Command, timeout: Duration) -> std::io::Result<Output> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    fn drain<R: Read + Send + 'static>(r: Option<R>) -> std::sync::mpsc::Receiver<Vec<u8>> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut r) = r {
+                let _ = r.read_to_end(&mut buf);
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    }
+    let out = drain(child.stdout.take());
+    let err = drain(child.stderr.take());
+    let start = Instant::now();
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if start.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            crate::diag::log(format!("timeout: {} killed after {:?}", cmd.get_program().to_string_lossy(), timeout));
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "child process timed out"));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    };
+    let grace = Duration::from_secs(2);
+    Ok(Output {
+        status,
+        stdout: out.recv_timeout(grace).unwrap_or_default(),
+        stderr: err.recv_timeout(grace).unwrap_or_default(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn output_timeout_kills_hung_child() {
+        let t = Instant::now();
+        let r = output_timeout(hidden_command("sleep").arg("10"), Duration::from_millis(100));
+        assert!(r.is_err());
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let ok = output_timeout(hidden_command("echo").arg("hi"), Duration::from_secs(5)).unwrap();
+        assert_eq!(ok.stdout, b"hi
+");
+    }
     use std::path::{Path, PathBuf};
 
     #[test]

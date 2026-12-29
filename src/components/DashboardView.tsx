@@ -40,6 +40,7 @@ interface DashboardViewProps {
   onStartScan: () => void;
   onCancelScan: () => void;
   isScanning: boolean;
+  cancelling?: boolean;
   progress: ScanProgress | null;
   history: ScanRecord[];
   selectedScanId: string | null;
@@ -86,6 +87,7 @@ export function DashboardView({
   onStartScan,
   onCancelScan,
   isScanning,
+  cancelling = false,
   progress,
   history,
   selectedScanId,
@@ -202,9 +204,9 @@ export function DashboardView({
 
           <div className="hero-actions">
             {isScanning ? (
-              <button className="btn btn-danger" onClick={onCancelScan}>
+              <button className="btn btn-danger" onClick={onCancelScan} disabled={cancelling}>
                 <Square size={15} />
-                <span>Cancel Scan</span>
+                <span>{cancelling ? "Cancelling…" : "Cancel Scan"}</span>
               </button>
             ) : (
               <button
@@ -294,7 +296,15 @@ export function DashboardView({
             <div className="progress-header">
               <div className="progress-status">
                 <span className={isScanning ? "pulse-dot active" : "pulse-dot done"} />
-                <span>{isScanning ? "Scanning files…" : "Last scan completed"}</span>
+                <span>
+                  {isScanning
+                    ? cancelling
+                      ? "Cancelling scan…"
+                      : `${progress?.phase || "Preparing scan"}…`
+                    : progress?.phase === "Scan cancelled"
+                      ? "Scan cancelled"
+                      : "Last scan completed"}
+                </span>
               </div>
               <span className="progress-pct">
                 {progress ? `${progress.percent.toFixed(1)}%` : "0.0%"}
@@ -315,9 +325,11 @@ export function DashboardView({
                   Files scanned:{" "}
                   <strong>
                     {progress?.files_scanned.toLocaleString() ?? 0}
-                    {progress?.total_files != null
+{progress?.total_files != null
                       ? ` / ${progress.total_files.toLocaleString()}`
-                      : ""}
+                      : progress?.files_discovered
+                        ? ` / ${progress.files_discovered.toLocaleString()}+`
+                        : ""}
                   </strong>
                 </span>
               </div>

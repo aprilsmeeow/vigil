@@ -256,17 +256,19 @@ pub fn set_start_in_tray_at_signin(enable: bool) -> Result<(), String> {
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|_| "Vigil.exe".to_string());
             let val = format!("\"{}\" --tray", exe);
-            let out = hidden_command("reg")
-                .args(["add", RUN_KEY, "/v", "VigilTray", "/t", "REG_SZ", "/d", &val, "/f"])
-                .output()
+            let out = crate::proc::output_timeout(
+                hidden_command("reg").args(["add", RUN_KEY, "/v", "VigilTray", "/t", "REG_SZ", "/d", &val, "/f"]),
+                std::time::Duration::from_secs(10),
+            )
                 .map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
             }
         } else {
-            let _ = hidden_command("reg")
-                .args(["delete", RUN_KEY, "/v", "VigilTray", "/f"])
-                .output();
+            let _ = crate::proc::output_timeout(
+                hidden_command("reg").args(["delete", RUN_KEY, "/v", "VigilTray", "/f"]),
+                std::time::Duration::from_secs(10),
+            );
         }
         Ok(())
     }

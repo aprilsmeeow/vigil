@@ -1951,9 +1951,10 @@ mod windows_impl {
     }
 
     fn query_shadow_volumes() -> Vec<(String, Option<String>)> {
-        let out = crate::proc::hidden_command("vssadmin")
-            .args(["list", "shadows"])
-            .output();
+        let out = crate::proc::output_timeout(
+            crate::proc::hidden_command("vssadmin").args(["list", "shadows"]),
+            std::time::Duration::from_secs(15),
+        );
         match out {
             Ok(o) if o.status.success() => {
                 let text = String::from_utf8_lossy(&o.stdout);

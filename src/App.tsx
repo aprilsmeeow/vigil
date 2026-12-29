@@ -23,6 +23,9 @@ import {
   removeAllowlist,
   listSchedules,
   onScanComplete,
+  onScanFailed,
+  getScanStatus,
+  getScanById,
   onScanProgress,
   pickScanFolder,
   quarantineThreat,
@@ -100,6 +103,12 @@ export function App() {
   const setActiveScheduleRunId = (id: string | null) => {
     activeScheduleRunId.current = id;
   };
+  const [cancelling, setCancelling] = useState(false);
+  const activeScanId = useRef<string | null>(null);
+  const startingScan = useRef(false);
+  const cancelPending = useRef(false);
+  const finishedScanIds = useRef(new Set<string>());
+  const finishScanRef = useRef<(r: ScanRecord) => void>(() => {});
   const [initialLoading, setInitialLoading] = useState(true);
   const [startupLoading, setStartupLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -169,10 +178,32 @@ export function App() {
     };
 
     onScanProgress((p) => {
+      if (finishedScanIds.current.has(p.scan_id)) return;
+      if (activeScanId.current && activeScanId.current !== p.scan_id) return;
       setProgress(p);
-    }).then(track);
+    }).then(track).catch(() => {});
 
-    onScanComplete((record) => {
+    onScanFailed((msg) => {
+      activeScanId.current = null;
+      activeScheduleRunId.current = null;
+      setIsScanning(false);
+      setCancelling(false);
+      setProgress(null);
+      setErrorMessage(msg);
+    }).then(track).catch(() => {});
+
+    const finishScan = (record: ScanRecord) => {
+      if (finishedScanIds.current.has(record.id)) return;
+      finishedScanIds.current.add(record.id);
+      activeScanId.current = null;
+      setCancelling(false);
+      setProgress((prev) =>
+        prev && prev.scan_id === record.id
+          ? { ...prev, files_scanned: record.files_scanned, threats_found: record.threats_found, current_file: "",
+              percent: record.status === "cancelled" ? prev.percent : 100,
+              phase: record.status === "cancelled" ? "Scan cancelled" : "Last scan completed" }
+          : prev
+      );
       setIsScanning(false);
       setHistory((prev) => [record, ...prev.filter((r) => r.id !== record.id)]);
       setSelectedScanId(record.id);
@@ -187,7 +218,20 @@ export function App() {
           `${record.files_scanned} files scanned · ${record.threats_found} threat(s) found`
         ).then(() => refreshPersistence());
       }
-    }).then(track);
+    };
+    finishScanRef.current = finishScan;
+    onScanComplete(finishScan).then(track).catch(() => {});
+
+    // Reattach to a scan that kept running while the window was closed.
+    getScanStatus()
+      .then((s) => {
+        if (!disposed && s?.running && s.scan_id) {
+          activeScanId.current = s.scan_id;
+          setProgress(s.progress);
+          setIsScanning(true);
+        }
+      })
+      .catch(() => {});
 
     return () => {
       disposed = true;
@@ -207,6 +251,43 @@ export function App() {
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
   }, []);
+
+  // Fallback polling so progress and completion arrive even if an event is missed.
+  useEffect(() => {
+    if (!isScanning) return;
+    let stopped = false;
+    const timer = window.setInterval(async () => {
+      const id = activeScanId.current;
+      if (!id) return;
+      try {
+        const s = await getScanStatus();
+        if (stopped || !s || activeScanId.current !== id) return;
+        if (s.running) {
+          const p = s.progress;
+          if (p) setProgress((prev) => (prev && prev.scan_id === p.scan_id && prev.elapsed_ms > p.elapsed_ms ? prev : p));
+          return;
+        }
+        const rec = s.last_completed_id === id ? await getScanById(id) : null;
+        if (stopped || activeScanId.current !== id) return;
+        if (rec) {
+          finishScanRef.current(rec);
+        } else {
+          activeScanId.current = null;
+          activeScheduleRunId.current = null;
+          setIsScanning(false);
+          setCancelling(false);
+          setProgress(null);
+          setErrorMessage(s.error ?? "The scan ended unexpectedly.");
+        }
+      } catch {
+        // retry on the next tick
+      }
+    }, 500);
+    return () => {
+      stopped = true;
+      window.clearInterval(timer);
+    };
+  }, [isScanning]);
 
   const activeScan = useMemo(() => {
     if (!selectedScanId) return history[0] ?? null;
@@ -230,11 +311,20 @@ export function App() {
   const launchScan = async (mode: ScanMode, path?: string, scheduleId?: string) => {
     setErrorMessage(null);
     setProgress(null);
+    setCancelling(false);
+    activeScanId.current = null;
     setIsScanning(true);
     setActiveScheduleRunId(scheduleId ?? null);
+    startingScan.current = true;
+    cancelPending.current = false;
     try {
-      await startScan(mode, mode === "custom" ? path : undefined);
+      const id = await startScan(mode, mode === "custom" ? path : undefined, includeMemoryScan, includeDriverAudit);
+      startingScan.current = false;
+      if (id !== "started" && !finishedScanIds.current.has(id)) activeScanId.current = id;
+      if (cancelPending.current) void cancelScan().catch(() => {});
     } catch (err) {
+      startingScan.current = false;
+      setCancelling(false);
       setIsScanning(false);
       setActiveScheduleRunId(null);
       setErrorMessage(String(err));
@@ -246,9 +336,19 @@ export function App() {
   };
 
   const handleCancelScan = async () => {
+    setCancelling(true);
+    if (startingScan.current) {
+      cancelPending.current = true;
+      return;
+    }
     try {
-      await cancelScan();
+      const ok = await cancelScan();
+      if (!ok && !activeScanId.current) {
+        setIsScanning(false);
+        setCancelling(false);
+      }
     } catch (err) {
+      setCancelling(false);
       setErrorMessage(String(err));
     }
   };
@@ -515,6 +615,7 @@ export function App() {
             onStartScan={handleStartScan}
             onCancelScan={handleCancelScan}
             isScanning={isScanning}
+            cancelling={cancelling}
             progress={progress}
             history={history}
             selectedScanId={selectedScanId}

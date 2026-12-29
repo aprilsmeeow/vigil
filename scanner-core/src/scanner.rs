@@ -24,12 +24,14 @@ use chrono::Utc;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::HashMap;
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
 const MAX_INSPECT_FILE_BYTES: u64 = 25 * 1024 * 1024;
+const MAX_ARCHIVE_FILE_BYTES: u64 = 200 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
@@ -75,10 +77,11 @@ impl ScanOptions {
 pub fn default_full_scan_targets() -> Vec<PathBuf> {
     #[cfg(windows)]
     {
+        let drive = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".to_string());
         let candidates = [
-            PathBuf::from("C:\\Users"),
-            PathBuf::from("C:\\ProgramData"),
-            PathBuf::from("C:\\Windows\\Temp"),
+            PathBuf::from(format!("{}\\Users", drive)),
+            std::env::var("ProgramData").map(PathBuf::from).unwrap_or_else(|_| PathBuf::from(format!("{}\\ProgramData", drive))),
+            PathBuf::from(format!("{}\\Windows\\Temp", drive)),
         ];
         candidates.into_iter().filter(|p| p.exists()).collect()
     }
@@ -322,6 +325,12 @@ fn scan_archive_file(
     let mut detections = Vec::new();
     let mut suppressed = 0u64;
 
+    let size = fs::metadata(archive_path).map(|m| m.len()).unwrap_or(0);
+    if size > MAX_ARCHIVE_FILE_BYTES {
+        crate::diag::log(format!("skip (archive too large, {} bytes): {}", size, archive_path.display()));
+        return (detections, vec![], 0);
+    }
+
     let data = match fs::read(archive_path) {
         Ok(d) => d,
         Err(_) => return (detections, vec![], 0),
@@ -397,170 +406,518 @@ fn scan_archive_file(
     (detections, extracted.notices, suppressed)
 }
 
-pub fn run_scan<F>(
-    options: &ScanOptions,
-    cancel_flag: Arc<AtomicBool>,
-    mut on_progress: F,
-) -> ScanRecord
+/// Limits and hooks for one scan run.
+#[derive(Clone)]
+pub struct ScanLimits {
+    pub file_timeout: Duration,
+    pub phase_timeout: Duration,
+    pub workers: usize,
+    /// Test hook invoked on the worker before each file is inspected.
+    pub before_file: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        let cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2);
+        Self {
+            file_timeout: Duration::from_secs(45),
+            phase_timeout: Duration::from_secs(180),
+            workers: (cores / 2).clamp(1, 4),
+            before_file: None,
+        }
+    }
+}
+
+pub fn run_scan<F>(options: &ScanOptions, cancel_flag: Arc<AtomicBool>, on_progress: F) -> ScanRecord
 where
     F: FnMut(ScanProgress),
 {
-    let scan_id = Uuid::new_v4().to_string();
-    let started_at = Utc::now().to_rfc3339();
-    let start_instant = Instant::now();
+    run_scan_with(&Uuid::new_v4().to_string(), options, cancel_flag, &ScanLimits::default(), on_progress)
+}
 
-    let mut candidate_files: Vec<PathBuf> = Vec::new();
-    for root in &options.target_paths {
-        if cancel_flag.load(Ordering::Relaxed) {
+pub enum Bounded<T> {
+    Done(T),
+    Cancelled,
+    TimedOut,
+    Failed,
+}
+
+/// Run work on its own thread, giving up on cancel or timeout. Abandoned work is
+/// left to finish in the background and its result is discarded.
+pub fn run_bounded<T: Send + 'static>(
+    cancel: &AtomicBool,
+    timeout: Duration,
+    mut tick: impl FnMut(),
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Bounded<T> {
+    let (tx, rx) = mpsc::channel();
+    if std::thread::Builder::new()
+        .name("vigil-phase".into())
+        .spawn(move || {
+            let _ = tx.send(work());
+        })
+        .is_err()
+    {
+        return Bounded::Failed;
+    }
+    let start = Instant::now();
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Bounded::Cancelled;
+        }
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(v) => return Bounded::Done(v),
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Bounded::Failed,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if start.elapsed() >= timeout {
+                    return Bounded::TimedOut;
+                }
+                tick();
+            }
+        }
+    }
+}
+
+/// Cloud-only placeholders (e.g. OneDrive) would be downloaded if read.
+fn is_cloud_placeholder(meta: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const OFFLINE: u32 = 0x1000;
+        const RECALL_ON_OPEN: u32 = 0x40000;
+        const RECALL_ON_DATA_ACCESS: u32 = 0x400000;
+        meta.file_attributes() & (OFFLINE | RECALL_ON_OPEN | RECALL_ON_DATA_ACCESS) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+#[derive(Default)]
+struct Queue {
+    files: Vec<(PathBuf, u64)>,
+    next: usize,
+    done: bool,
+}
+
+struct Shared {
+    queue: Mutex<Queue>,
+    ready: Condvar,
+    stop: AtomicBool,
+}
+
+impl Shared {
+    fn q(&self) -> MutexGuard<'_, Queue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn push(&self, batch: &mut Vec<(PathBuf, u64)>) {
+        if !batch.is_empty() {
+            self.q().files.append(batch);
+            self.ready.notify_all();
+        }
+    }
+    fn take(&self) -> Option<(usize, PathBuf)> {
+        let mut q = self.q();
+        loop {
+            if self.stop.load(Ordering::Relaxed) {
+                return None;
+            }
+            if q.next < q.files.len() {
+                let i = q.next;
+                q.next += 1;
+                return Some((i, q.files[i].0.clone()));
+            }
+            if q.done {
+                return None;
+            }
+            q = self.ready.wait_timeout(q, Duration::from_millis(100)).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+    fn halt(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.ready.notify_all();
+    }
+}
+
+fn discover(shared: &Shared, roots: &[PathBuf], exclude: &[PathBuf]) {
+    let mut batch = Vec::new();
+    let mut last = Instant::now();
+    let mut cloud = 0u64;
+    let mut errors = 0u64;
+    'roots: for root in roots {
+        if shared.stop.load(Ordering::Relaxed) {
             break;
         }
-        if root.is_file() {
-            if !is_excluded(root, &options.exclude_dirs) {
-                candidate_files.push(root.clone());
-            }
+        // Skip roots already covered by another root (quick scans overlap heavily).
+        let covered = roots.iter().any(|o| o != root && root.starts_with(o) && o.is_dir());
+        if covered {
             continue;
         }
         for entry in WalkDir::new(root)
             .follow_links(false)
             .into_iter()
-            .filter_entry(|e| !is_excluded(e.path(), &options.exclude_dirs))
-            .flatten()
+            .filter_entry(|e| !is_excluded(e.path(), exclude))
         {
+            if shared.stop.load(Ordering::Relaxed) {
+                break 'roots;
+            }
+            let entry = match entry {
+                Ok(e) => e,
+                Err(_) => {
+                    errors += 1;
+                    continue;
+                }
+            };
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let size = match entry.metadata() {
+                Ok(m) => {
+                    if is_cloud_placeholder(&m) {
+                        cloud += 1;
+                        continue;
+                    }
+                    m.len()
+                }
+                Err(_) => 0,
+            };
+            batch.push((entry.into_path(), size));
+            if batch.len() >= 256 || last.elapsed() >= Duration::from_millis(50) {
+                shared.push(&mut batch);
+                last = Instant::now();
+            }
+        }
+    }
+    shared.push(&mut batch);
+    shared.q().done = true;
+    shared.ready.notify_all();
+    crate::diag::log(format!(
+        "discovery finished: {} files, {} cloud-only skipped, {} unreadable entries",
+        shared.q().files.len(), cloud, errors
+    ));
+}
+
+struct FileResult {
+    detections: Vec<Detection>,
+    notices: Vec<ArchiveNotice>,
+    suppressed: u64,
+}
+
+enum Msg {
+    Started(usize, PathBuf),
+    Finished(usize, usize, PathBuf, Option<FileResult>),
+    Exited(usize),
+}
+
+struct WorkerCtx {
+    shared: Arc<Shared>,
+    yara: Option<Arc<YaraEngine>>,
+    hashes: Arc<MalwareHashDb>,
+    allowlist: Vec<AllowlistEntry>,
+    before_file: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+}
+
+fn spawn_worker(id: usize, ctx: Arc<WorkerCtx>, tx: mpsc::Sender<Msg>, retired: Arc<AtomicBool>) -> bool {
+    std::thread::Builder::new()
+        .name("vigil-worker".into())
+        .spawn(move || {
+            while !retired.load(Ordering::Relaxed) {
+                let Some((idx, path)) = ctx.shared.take() else { break };
+                if tx.send(Msg::Started(id, path.clone())).is_err() {
+                    return;
+                }
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some(h) = &ctx.before_file {
+                        h(&path);
+                    }
+                    let y = ctx.yara.as_deref();
+                    if is_supported_archive(&path) {
+                        let (detections, notices, suppressed) = scan_archive_file(&path, y, Some(&ctx.hashes), &ctx.allowlist);
+                        FileResult { detections, notices, suppressed }
+                    } else {
+                        let (d, s) = scan_single_file_full(&path, y, Some(&ctx.hashes), &ctx.allowlist);
+                        FileResult { detections: d.into_iter().collect(), notices: vec![], suppressed: s as u64 }
+                    }
+                }))
+                .ok();
+                if retired.load(Ordering::Relaxed) || tx.send(Msg::Finished(id, idx, path, res)).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(Msg::Exited(id));
+        })
+        .is_ok()
+}
+
+pub fn run_scan_with<F>(
+    scan_id: &str,
+    options: &ScanOptions,
+    cancel_flag: Arc<AtomicBool>,
+    limits: &ScanLimits,
+    mut on_progress: F,
+) -> ScanRecord
+where
+    F: FnMut(ScanProgress),
+{
+    let started_at = Utc::now().to_rfc3339();
+    let start = Instant::now();
+    crate::diag::log(format!("scan {} start mode={} targets={}", scan_id, options.scan_mode, options.target_paths.len()));
+    for t in options.target_paths.iter().take(20) {
+        crate::diag::log(format!("  target: {}", t.display()));
+    }
+
+    let shared = Arc::new(Shared { queue: Mutex::new(Queue::default()), ready: Condvar::new(), stop: AtomicBool::new(false) });
+    let mut cancelled = cancel_flag.load(Ordering::Relaxed);
+    let mut files_scanned = 0u64;
+    let mut suppressed_count = 0u64;
+    let mut threats = 0u64;
+    let mut found: Vec<(usize, Detection)> = Vec::new();
+    let mut archive_notices: Vec<ArchiveNotice> = Vec::new();
+    let mut skipped = 0u64;
+
+    let progress = |phase: &str, scanned: u64, total: Option<u64>, disc: u64, threats: u64, cur: &str, pct: f32| ScanProgress {
+        scan_id: scan_id.to_string(),
+        target_path: options.label.clone(),
+        files_scanned: scanned,
+        total_files: total,
+        threats_found: threats,
+        current_file: cur.to_string(),
+        elapsed_ms: start.elapsed().as_millis() as u64,
+        percent: pct,
+        phase: phase.to_string(),
+        files_discovered: disc,
+    };
+
+    if !cancelled {
+        let (s2, roots, ex) = (shared.clone(), options.target_paths.clone(), options.exclude_dirs.clone());
+        if std::thread::Builder::new().name("vigil-discover".into()).spawn(move || discover(&s2, &roots, &ex)).is_err() {
+            crate::diag::log("error: could not start discovery thread");
+            shared.q().done = true;
+        }
+        let ctx = Arc::new(WorkerCtx {
+            shared: shared.clone(),
+            yara: options.yara_engine.clone(),
+            hashes: MalwareHashDb::shared(options.data_dir.as_deref()),
+            allowlist: options.allowlist.clone(),
+            before_file: limits.before_file.clone(),
+        });
+        let (tx, rx) = mpsc::channel::<Msg>();
+        // worker id -> (retire flag, current job)
+        let mut workers: HashMap<usize, (Arc<AtomicBool>, Option<(Instant, PathBuf)>)> = HashMap::new();
+        let mut next_id = 0usize;
+        let mut abandoned = 0usize;
+        let mut launch = |workers: &mut HashMap<usize, (Arc<AtomicBool>, Option<(Instant, PathBuf)>)>| {
+            let flag = Arc::new(AtomicBool::new(false));
+            if spawn_worker(next_id, ctx.clone(), tx.clone(), flag.clone()) {
+                workers.insert(next_id, (flag, None));
+            }
+            next_id += 1;
+        };
+        for _ in 0..limits.workers.max(1) {
+            launch(&mut workers);
+        }
+        if workers.is_empty() {
+            crate::diag::log("error: could not start scan workers");
+        }
+
+        let mut last_emit = Instant::now();
+        let mut last_log = Instant::now();
+        let mut last_activity = Instant::now();
+        let mut current = String::new();
+        let mut best_pct = 0f32;
+        while !workers.is_empty() {
             if cancel_flag.load(Ordering::Relaxed) {
+                cancelled = true;
                 break;
             }
-            if entry.file_type().is_file() {
-                candidate_files.push(entry.into_path());
+            let mut emit = false;
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Msg::Started(id, p)) => {
+                    if let Some(w) = workers.get_mut(&id) {
+                        w.1 = Some((Instant::now(), p));
+                    }
+                    last_activity = Instant::now();
+                }
+                Ok(Msg::Finished(id, idx, p, res)) => {
+                    if let Some(w) = workers.get_mut(&id) {
+                        w.1 = None;
+                        last_activity = Instant::now();
+                        files_scanned += 1;
+                        current = p.to_string_lossy().to_string();
+                        emit = true;
+                        match res {
+                            Some(r) => {
+                                threats += r.detections.len() as u64;
+                                found.extend(r.detections.into_iter().map(|d| (idx, d)));
+                                archive_notices.extend(r.notices);
+                                suppressed_count += r.suppressed;
+                            }
+                            None => {
+                                skipped += 1;
+                                crate::diag::log(format!("skip (error while inspecting): {}", current));
+                            }
+                        }
+                    }
+                }
+                Ok(Msg::Exited(id)) => {
+                    workers.remove(&id);
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+
+            let stuck: Vec<usize> = workers
+                .iter()
+                .filter(|(_, w)| w.1.as_ref().map(|(t, _)| t.elapsed() >= limits.file_timeout).unwrap_or(false))
+                .map(|(id, _)| *id)
+                .collect();
+            for id in stuck {
+                if let Some((flag, Some((_, p)))) = workers.remove(&id) {
+                    flag.store(true, Ordering::Relaxed);
+                    files_scanned += 1;
+                    skipped += 1;
+                    abandoned += 1;
+                    last_activity = Instant::now();
+                    crate::diag::log(format!("skip (timed out after {:?}): {}", limits.file_timeout, p.display()));
+                    if abandoned <= 16 {
+                        launch(&mut workers);
+                    } else {
+                        crate::diag::log("too many timed-out files; not replacing worker");
+                    }
+                }
+            }
+
+            let (disc, done, idle) = {
+                let q = shared.q();
+                (q.files.len() as u64, q.done, q.next >= q.files.len())
+            };
+            if !done && idle && last_activity.elapsed() >= limits.phase_timeout {
+                crate::diag::log("discovery stalled; continuing with files found so far");
+                shared.q().done = true;
+                shared.ready.notify_all();
+            }
+            if emit || last_emit.elapsed() >= Duration::from_millis(200) {
+                last_emit = Instant::now();
+                let pct = if disc > 0 { files_scanned as f32 / disc as f32 * 100.0 } else { 0.0 };
+                best_pct = if done { pct.min(100.0) } else { best_pct.max(pct.min(95.0)) };
+                let shown = if emit || !current.is_empty() && workers.values().all(|w| w.1.is_none()) {
+                    current.clone()
+                } else {
+                    workers.values().find_map(|w| w.1.as_ref().map(|(_, p)| p.to_string_lossy().to_string())).unwrap_or_else(|| current.clone())
+                };
+                let phase = if disc == 0 && !done { "Finding files" } else { "Scanning files" };
+                on_progress(progress(phase, files_scanned, done.then_some(disc), disc, threats, &shown, best_pct));
+            }
+            if last_log.elapsed() >= Duration::from_secs(15) {
+                last_log = Instant::now();
+                crate::diag::log(format!("progress: {} of {} files, {} threats, at {}", files_scanned, disc, threats, current));
             }
         }
     }
-
-    // Inventory (path, size) for Family Tree self-copy correlation (hash only same-size files)
-    let lineage_inventory: Vec<(PathBuf, u64)> = candidate_files
-        .iter()
-        .filter_map(|p| fs::metadata(p).ok().map(|m| (p.clone(), m.len())))
-        .collect();
-
-    let total_files = candidate_files.len() as u64;
-    let mut files_scanned: u64 = 0;
-    let mut suppressed_count: u64 = 0;
-    let mut detections: Vec<Detection> = Vec::new();
-    let mut archive_notices: Vec<ArchiveNotice> = Vec::new();
-    let mut cancelled = cancel_flag.load(Ordering::Relaxed);
-    let yara_ref = options.yara_engine.as_deref();
-    let hash_db = MalwareHashDb::shared(options.data_dir.as_deref());
-
-    for file_path in candidate_files {
-        if cancel_flag.load(Ordering::Relaxed) {
-            cancelled = true;
-            break;
-        }
-
-        if is_supported_archive(&file_path) {
-            let (mut arch_dets, mut notices, sup) =
-                scan_archive_file(&file_path, yara_ref, Some(&hash_db), &options.allowlist);
-            detections.append(&mut arch_dets);
-            archive_notices.append(&mut notices);
-            suppressed_count += sup;
-        } else {
-            let (det_opt, sup) =
-                scan_single_file_full(&file_path, yara_ref, Some(&hash_db), &options.allowlist);
-            if sup {
-                suppressed_count += 1;
-            }
-            if let Some(det) = det_opt {
-                detections.push(det);
-            }
-        }
-
-        files_scanned += 1;
-        let percent = if total_files > 0 {
-            ((files_scanned as f32) / (total_files as f32) * 100.0).min(100.0)
-        } else {
-            100.0
-        };
-
-        on_progress(ScanProgress {
-            scan_id: scan_id.clone(),
-            target_path: options.label.clone(),
-            files_scanned,
-            total_files: Some(total_files),
-            threats_found: detections.len() as u64,
-            current_file: file_path.to_string_lossy().to_string(),
-            elapsed_ms: start_instant.elapsed().as_millis() as u64,
-            percent,
-        });
+    shared.halt();
+    cancelled |= cancel_flag.load(Ordering::Relaxed);
+    let total = shared.q().files.len() as u64;
+    crate::diag::log(format!(
+        "files done: {} scanned of {}, {} skipped, {} threats, {} ms{}",
+        files_scanned, total, skipped, threats, start.elapsed().as_millis(), if cancelled { " (cancelled)" } else { "" }
+    ));
+    if total == 0 && !cancelled {
+        on_progress(progress("Scanning files", 0, Some(0), 0, 0, "", 100.0));
     }
 
-    if total_files == 0 && !cancelled {
-        on_progress(ScanProgress {
-            scan_id: scan_id.clone(),
-            target_path: options.label.clone(),
-            files_scanned: 0,
-            total_files: Some(0),
-            threats_found: 0,
-            current_file: String::new(),
-            elapsed_ms: start_instant.elapsed().as_millis() as u64,
-            percent: 100.0,
-        });
+    found.sort_by_key(|(i, _)| *i);
+    let mut detections: Vec<Detection> = found.into_iter().map(|(_, d)| d).collect();
+
+    // Runs one post-processing phase with a timeout and immediate cancellation.
+    macro_rules! phase {
+        ($name:expr, $work:expr) => {{
+            if cancelled || cancel_flag.load(Ordering::Relaxed) {
+                cancelled = true;
+                None
+            } else {
+                let t = Instant::now();
+                let n = detections.len() as u64;
+                crate::diag::log(format!("phase: {}", $name));
+                on_progress(progress($name, files_scanned, Some(total), total, n, "", 99.0));
+                let mut last = Instant::now();
+                let r = run_bounded(&cancel_flag, limits.phase_timeout, || {
+                    if last.elapsed() >= Duration::from_millis(200) {
+                        last = Instant::now();
+                        on_progress(progress($name, files_scanned, Some(total), total, n, "", 99.0));
+                    }
+                }, $work);
+                match r {
+                    Bounded::Done(v) => {
+                        crate::diag::log(format!("phase done: {} ({} ms)", $name, t.elapsed().as_millis()));
+                        Some(v)
+                    }
+                    Bounded::Cancelled => { cancelled = true; None }
+                    Bounded::TimedOut => { crate::diag::log(format!("phase skipped (timeout): {}", $name)); None }
+                    Bounded::Failed => { crate::diag::log(format!("phase failed: {}", $name)); None }
+                }
+            }
+        }};
     }
 
-    let startup_audit: Vec<StartupItem> = if options.include_startup_audit && !cancelled {
-        run_startup_audit(options.startup_sandbox_root.as_deref())
-    } else {
-        Vec::new()
-    };
+    let mut startup_audit: Vec<StartupItem> = Vec::new();
+    if options.include_startup_audit {
+        let root = options.startup_sandbox_root.clone();
+        startup_audit = phase!("Checking startup items", move || run_startup_audit(root.as_deref())).unwrap_or_default();
+    }
 
     // Full & Custom only: user-mode Memory Scan & Driver Audit (Quick stays fast)
     let is_quick = options.scan_mode.eq_ignore_ascii_case("quick");
     let mut memory_summary = None;
     let mut active_process_paths: Vec<String> = Vec::new();
-    if !cancelled && !is_quick && options.include_memory_scan {
-        let (mut mem_dets, summary, active_imgs) = run_memory_scan(
-            options.skip_anticheat_processes,
-            yara_ref,
-            options.startup_sandbox_root.as_deref(),
-        );
-        detections.append(&mut mem_dets);
-        memory_summary = Some(summary);
-        active_process_paths = active_imgs;
+    if !is_quick && options.include_memory_scan {
+        let (skip, y, root) = (options.skip_anticheat_processes, options.yara_engine.clone(), options.startup_sandbox_root.clone());
+        if let Some((mut d, summary, imgs)) = phase!("Scanning memory", move || run_memory_scan(skip, y.as_deref(), root.as_deref())) {
+            detections.append(&mut d);
+            memory_summary = Some(summary);
+            active_process_paths = imgs;
+        }
     }
 
     let mut driver_audit = Vec::new();
-    if !cancelled && !is_quick && options.include_driver_audit {
-        let (items, mut drv_dets) = run_driver_audit(
-            options.data_dir.as_deref(),
-            options.startup_sandbox_root.as_deref(),
-        );
-        driver_audit = items;
-        detections.append(&mut drv_dets);
+    if !is_quick && options.include_driver_audit {
+        let (dd, root) = (options.data_dir.clone(), options.startup_sandbox_root.clone());
+        if let Some((items, mut d)) = phase!("Auditing drivers", move || run_driver_audit(dd.as_deref(), root.as_deref())) {
+            driver_audit = items;
+            detections.append(&mut d);
+        }
     }
 
     // Safe-file re-checks run during EVERY scan (Quick, Full, Custom)
     let mut safe_files_changed = 0u32;
-    if !cancelled {
-        if let Some(ref ddir) = options.data_dir {
-            if let Ok(al_store) = AllowlistStore::new(ddir) {
-                if let Ok(mut drift_dets) =
-                    al_store.recheck_all(yara_ref, &startup_audit, &active_process_paths)
-                {
-                    safe_files_changed = drift_dets.len() as u32;
-                    detections.append(&mut drift_dets);
-                }
+    if let Some(ddir) = options.data_dir.clone() {
+        let (y, sa) = (options.yara_engine.clone(), startup_audit.clone());
+        let r = phase!("Re-checking safe files", move || {
+            AllowlistStore::new(&ddir).and_then(|s| s.recheck_all(y.as_deref(), &sa, &active_process_paths)).map_err(|e| e.to_string())
+        });
+        match r {
+            Some(Ok(mut d)) => {
+                safe_files_changed = d.len() as u32;
+                detections.append(&mut d);
             }
+            Some(Err(e)) => crate::diag::log(format!("error re-checking safe files: {}", e)),
+            None => {}
         }
     }
 
-    // Family Tree (lineage): embedded payloads, self-copies, dropped siblings, persistence links,
-    // process snapshot (read-only) and Watch-mode ETW spawn/drop edges. Observational only.
-    if !cancelled {
-        crate::lineage::attach_lineage(
-            &mut detections,
-            &lineage_inventory,
-            &startup_audit,
-            options.startup_sandbox_root.as_deref(),
-            options.data_dir.as_deref(),
-        );
+    // Family Tree (lineage): observational only.
+    if !detections.is_empty() {
+        let mut d = detections.clone();
+        let sizes: std::collections::HashSet<u64> = d.iter().map(|x| x.file_size).collect();
+        let inventory: Vec<(PathBuf, u64)> = shared.q().files.iter().filter(|(_, s)| sizes.contains(s)).cloned().collect();
+        let (sa, root, dd) = (startup_audit.clone(), options.startup_sandbox_root.clone(), options.data_dir.clone());
+        if let Some(d) = phase!("Building family tree", move || {
+            crate::lineage::attach_lineage(&mut d, &inventory, &sa, root.as_deref(), dd.as_deref());
+            d
+        }) {
+            detections = d;
+        }
     }
 
     detections.sort_by(|a, b| {
@@ -568,25 +925,21 @@ where
             .cmp(&a.severity)
             .then_with(|| b.classification.confidence.cmp(&a.classification.confidence))
     });
-
-    let duration_ms = start_instant.elapsed().as_millis() as u64;
-    let completed_at = Utc::now().to_rfc3339();
+    if !cancelled {
+        on_progress(progress("Finishing", files_scanned, Some(total), total, detections.len() as u64, "", 100.0));
+    }
 
     ScanRecord {
-        id: scan_id,
+        id: scan_id.to_string(),
         started_at,
-        completed_at,
+        completed_at: Utc::now().to_rfc3339(),
         target_path: options.label.clone(),
         scan_mode: options.scan_mode.clone(),
         files_scanned,
         threats_found: detections.len() as u64,
         suppressed_count,
-        duration_ms,
-        status: if cancelled {
-            ScanStatus::Cancelled
-        } else {
-            ScanStatus::Completed
-        },
+        duration_ms: start.elapsed().as_millis() as u64,
+        status: if cancelled { ScanStatus::Cancelled } else { ScanStatus::Completed },
         detections,
         startup_audit,
         archive_notices,

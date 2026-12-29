@@ -382,9 +382,10 @@ fn collect_windows_startup_entries() -> Vec<RawStartupEntry> {
         PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup");
     collect_folder_startup(&common_startup, "Common Startup Folder", &mut out);
 
-    if let Ok(res) = crate::proc::hidden_command("schtasks")
-        .args(["/query", "/fo", "XML"])
-        .output()
+    if let Ok(res) = crate::proc::output_timeout(
+        crate::proc::hidden_command("schtasks").args(["/query", "/fo", "XML"]),
+        std::time::Duration::from_secs(20),
+    )
     {
         if res.status.success() {
             let xml = String::from_utf8_lossy(&res.stdout);

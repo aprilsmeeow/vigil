@@ -386,6 +386,12 @@ pub struct ScanProgress {
     pub current_file: String,
     pub elapsed_ms: u64,
     pub percent: f32,
+    /// Human-readable stage, e.g. "Scanning files".
+    #[serde(default)]
+    pub phase: String,
+    /// Files found so far while discovery is still running.
+    #[serde(default)]
+    pub files_discovered: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

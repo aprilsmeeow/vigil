@@ -12,6 +12,7 @@ import type {
   RestoreResult,
   ScanMode,
   ScanProgress,
+  ScanSnapshot,
   ScanRecord,
   ScanSchedule,
   ScheduleFrequency,
@@ -39,6 +40,7 @@ const requests = createRequestCache();
 const READ_COMMANDS = new Set([
   "get_default_scan_targets",
   "get_scan_history",
+  "get_scan_status",
   "get_startup_audit",
   "list_quarantined",
   "get_settings",
@@ -180,7 +182,12 @@ export async function pickScanFolder(): Promise<string | null> {
   return typeof selected === "string" ? selected : null;
 }
 
-export async function startScan(mode: ScanMode, customPath?: string): Promise<string> {
+export async function startScan(
+  mode: ScanMode,
+  customPath?: string,
+  includeMemoryScan?: boolean,
+  includeDriverAudit?: boolean
+): Promise<string> {
   if (!isTauriRuntime()) {
     const cur = await previewFetch<PreviewScanStatus>("/api/scan/status");
     previewBaselineCompletedId = cur.last_completed?.id ?? null;
@@ -191,7 +198,12 @@ export async function startScan(mode: ScanMode, customPath?: string): Promise<st
     startPreviewPolling();
     return "started";
   }
-  return invoke<string>("start_scan", { mode, customPath: customPath ?? null });
+  return invoke<string>("start_scan", {
+    mode,
+    customPath: customPath ?? null,
+    includeMemoryScan: includeMemoryScan ?? null,
+    includeDriverAudit: includeDriverAudit ?? null,
+  });
 }
 
 export async function cancelScan(): Promise<boolean> {
@@ -386,6 +398,21 @@ export async function onScanComplete(
     };
   }
   return listen<ScanRecord>("scan-complete", (e) => handler(e.payload));
+}
+
+export async function onScanFailed(handler: (message: string) => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<string>("scan-failed", (e) => handler(e.payload));
+}
+
+/** Desktop-only status snapshot, used alongside events. */
+export async function getScanStatus(): Promise<ScanSnapshot | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<ScanSnapshot>("get_scan_status");
+}
+
+export async function getScanById(scanId: string): Promise<ScanRecord | null> {
+  return invoke<ScanRecord | null>("get_scan_by_id", { scanId });
 }
 
 // ---- Drivers / LOLDrivers ----

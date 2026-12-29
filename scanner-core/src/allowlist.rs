@@ -94,7 +94,8 @@ pub fn capture_baseline(
     let bytes = fs::read(path).ok()?;
     let sha256 = sha256_hex(&bytes);
     let mtime = meta.modified().ok().map(fmt_time);
-    let last_accessed = meta.accessed().ok().map(fmt_time);
+    // Read atime after our own read so capturing a baseline doesn't itself look like drift.
+    let last_accessed = fs::metadata(path).ok().and_then(|m| m.accessed().ok()).or(meta.accessed().ok()).map(fmt_time);
     let zone_identifier = read_zone_identifier(path);
 
     let hit = analyze_bytes_with_yara(path, &bytes, yara);
@@ -705,7 +706,21 @@ impl AllowlistStore {
         }
 
         if mutated {
-            self.write_all(&entries)?;
+            // Merge into the current list so edits made during the scan are kept.
+            let _guard = crate::scan_control::write_lock("safe-file recheck");
+            let mut latest = self.list()?;
+            for cur in &mut latest {
+                if let Some(done) = entries.iter().find(|e| e.id == cur.id && e.sha256 == cur.sha256) {
+                    if done.last_checked_at.as_deref() == Some(now.as_str()) {
+                        cur.last_checked_at = done.last_checked_at.clone();
+                        cur.timeline = done.timeline.clone();
+                        cur.baseline = done.baseline.clone();
+                        cur.changed_since_baseline = done.changed_since_baseline;
+                        cur.last_diffs = done.last_diffs.clone();
+                    }
+                }
+            }
+            self.write_all(&latest)?;
         }
         Ok(drift_detections)
     }

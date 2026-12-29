@@ -263,7 +263,7 @@ fn register_windows_task(schedule: &ScanSchedule) -> Result<(), ScheduleError> {
             args.push(schedule.day_of_month.unwrap_or(1).clamp(1, 28).to_string());
         }
 
-        let out = hidden_command("schtasks").args(&args).output()?;
+        let out = crate::proc::output_timeout(hidden_command("schtasks").args(&args), std::time::Duration::from_secs(20))?;
         if !out.status.success() {
             return Err(ScheduleError::TaskScheduler(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -282,9 +282,10 @@ fn unregister_windows_task(schedule: &ScanSchedule) -> Result<(), ScheduleError>
     #[cfg(windows)]
     {
         use crate::proc::hidden_command;
-        let _ = hidden_command("schtasks")
-            .args(["/Delete", "/F", "/TN", &schedule.task_name])
-            .output();
+        let _ = crate::proc::output_timeout(
+            hidden_command("schtasks").args(["/Delete", "/F", "/TN", &schedule.task_name]),
+            std::time::Duration::from_secs(20),
+        );
         Ok(())
     }
     #[cfg(not(windows))]

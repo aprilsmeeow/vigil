@@ -24,7 +24,7 @@ use scanner_core::watch::{
 use scanner_core::history::ScanHistoryStore;
 use scanner_core::models::{
     AllowlistEntry, AppSettings, BehaviorProfile, LolDriversStatus, QuarantineEntry,
-    ReputationLookupResponse, ResourceAccessReport, RestoreResult, ScanProgress, ScanRecord,
+    ReputationLookupResponse, ResourceAccessReport, RestoreResult, ScanRecord,
     ScanSchedule, ScheduleFrequency, SeverityLevel, StartupItem, ToastRecord, WatchStatus,
     YaraStatusReport,
 };
@@ -33,9 +33,9 @@ use scanner_core::report::{generate_html_report, generate_pdf_report};
 use scanner_core::reputation::lookup_hash_reputation;
 use scanner_core::resources::analyze_resource_access;
 use scanner_core::rules::analyze_bytes;
-use scanner_core::scanner::{
-    default_full_scan_targets, default_quick_scan_targets, run_scan, ScanOptions,
-};
+use scanner_core::diag;
+use scanner_core::scan_control::{write_lock, EventSink, ScanController, ScanEvent, ScanRequest, ScanSnapshot};
+use scanner_core::scanner::default_full_scan_targets;
 use scanner_core::schedule::ScheduleStore;
 use scanner_core::settings::SettingsStore;
 use scanner_core::startup::run_startup_audit;
@@ -44,7 +44,7 @@ use serde::Serialize;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
@@ -58,13 +58,6 @@ static CROSS_VIEW_CACHE: TtlCache<Vec<scanner_core::integrity::HiddenProcessFind
     TtlCache::new(Duration::from_secs(30));
 static HISTORY_CACHE: TtlMap<DetectionHistory> = TtlMap::new(Duration::from_secs(60), 64);
 
-/// Serializes commands that modify Vigil's on-disk stores, which used to be
-/// serialized implicitly by running on the main thread.
-static WRITE_LOCK: Mutex<()> = Mutex::new(());
-
-fn write_lock() -> std::sync::MutexGuard<'static, ()> {
-    WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-}
 
 fn cached_startup_audit() -> Vec<StartupItem> {
     STARTUP_CACHE.get_or_load(|| run_startup_audit(None))
@@ -80,7 +73,7 @@ where
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         if writes {
-            let _guard = write_lock();
+            let _guard = write_lock("command");
             let out = work(&state, app.clone());
             STARTUP_CACHE.invalidate();
             HISTORY_CACHE.clear();
@@ -96,7 +89,7 @@ where
 pub struct AppState {
     pub data_dir: PathBuf,
     pub vault_dir: PathBuf,
-    pub active_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    pub scans: ScanController,
     pub explicit_quit: AtomicBool,
     pub etw: Arc<EtwConsumerController>,
     pub startup_integrity: Arc<std::sync::OnceLock<StartupIntegrityStatus>>,
@@ -131,10 +124,20 @@ impl AppState {
             }
         }
 
+        diag::init(&base_dir);
+        diag::log(format!("Vigil {} started", env!("CARGO_PKG_VERSION")));
+        let prev_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            if let Some(loc) = info.location() {
+                diag::log(format!("panic at {}:{}", loc.file(), loc.line()));
+            }
+            prev_hook(info);
+        }));
+
         Self {
+            scans: ScanController::new(&base_dir, &vault_dir),
             data_dir: base_dir,
             vault_dir,
-            active_cancel: Mutex::new(None),
             explicit_quit: AtomicBool::new(false),
             etw: Arc::new(EtwConsumerController::new()),
             // Computed off the main thread: it hashes the exe and queries Defender via PowerShell.
@@ -161,10 +164,7 @@ fn get_default_scan_targets_impl(state: &AppState) -> DefaultTargetsResponse {
         .into_iter()
         .map(|p| p.to_string_lossy().to_string())
         .collect();
-    let quick = default_quick_scan_targets(None)
-        .into_iter()
-        .map(|p| p.to_string_lossy().to_string())
-        .collect();
+    let quick = Vec::new();
     DefaultTargetsResponse {
         full_scan_paths: full,
         quick_scan_paths: quick,
@@ -174,156 +174,45 @@ fn get_default_scan_targets_impl(state: &AppState) -> DefaultTargetsResponse {
 }
 
 #[tauri::command]
-async fn start_scan(app: AppHandle, mode: String, custom_path: Option<String>, include_memory_scan: Option<bool>, include_driver_audit: Option<bool>) -> Result<String, String> {
-    run_blocking(app, false, move |state, app| start_scan_impl(app, state, mode, custom_path, include_memory_scan, include_driver_audit)).await
-}
-
-fn start_scan_impl(app: AppHandle, state: &AppState, mode: String, custom_path: Option<String>, include_memory_scan: Option<bool>, include_driver_audit: Option<bool>) -> Result<String, String> {
-    // Held only to reserve the slot; preparation below happens without it so cancel stays responsive.
-    let guard = state
-        .active_cancel
-        .lock()
-        .map_err(|_| "Scanner state lock poisoned".to_string())?;
-    if guard.is_some() {
-        return Err("A scan is already running".to_string());
-    }
-    drop(guard);
-
-    let settings = SettingsStore::new(&state.data_dir)
-        .and_then(|s| s.load())
-        .unwrap_or_default();
-    let yara = YaraEngine::shared(&settings.yara_rule_folders);
-    let allowlist = AllowlistStore::new(&state.data_dir)
-        .and_then(|s| s.list())
-        .unwrap_or_default();
-
-    let options = match mode.as_str() {
-        "custom" => {
-            let path_str = custom_path
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| "Custom scan requires a folder path".to_string())?;
-            let p = PathBuf::from(&path_str);
-            if !p.exists() {
-                return Err(format!("Selected path does not exist: {}", path_str));
-            }
-            ScanOptions {
-                target_paths: vec![p],
-                exclude_dirs: vec![state.vault_dir.clone()],
-                label: path_str,
-                scan_mode: "custom".to_string(),
-                yara_engine: Some(yara),
-                allowlist,
-                include_startup_audit: true,
-                startup_sandbox_root: None,
-                include_memory_scan: include_memory_scan.unwrap_or(true),
-                include_driver_audit: include_driver_audit.unwrap_or(true),
-                skip_anticheat_processes: settings.skip_anticheat_processes,
-                data_dir: Some(state.data_dir.clone()),
-            }
-        }
-        "quick" => {
-            let targets = default_quick_scan_targets(None);
-            ScanOptions {
-                target_paths: targets,
-                exclude_dirs: vec![state.vault_dir.clone()],
-                label: "Quick Scan (Downloads, Desktop, Temp, AppData, Startup & Processes)"
-                    .to_string(),
-                scan_mode: "quick".to_string(),
-                yara_engine: Some(yara),
-                allowlist,
-                include_startup_audit: true,
-                startup_sandbox_root: None,
-                include_memory_scan: false,
-                include_driver_audit: false,
-                skip_anticheat_processes: settings.skip_anticheat_processes,
-                data_dir: Some(state.data_dir.clone()),
-            }
-        }
-        _ => {
-            let targets = default_full_scan_targets();
-            let label = format!(
-                "Full System Scan ({})",
-                targets
-                    .iter()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-            ScanOptions {
-                target_paths: targets,
-                exclude_dirs: vec![state.vault_dir.clone()],
-                label,
-                scan_mode: "full".to_string(),
-                yara_engine: Some(yara),
-                allowlist,
-                include_startup_audit: true,
-                startup_sandbox_root: None,
-                include_memory_scan: include_memory_scan.unwrap_or(true),
-                include_driver_audit: include_driver_audit.unwrap_or(true),
-                skip_anticheat_processes: settings.skip_anticheat_processes,
-                data_dir: Some(state.data_dir.clone()),
-            }
-        }
-    };
-
-    let mut guard = state
-        .active_cancel
-        .lock()
-        .map_err(|_| "Scanner state lock poisoned".to_string())?;
-    if guard.is_some() {
-        return Err("A scan is already running".to_string());
-    }
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    *guard = Some(cancel_flag.clone());
-    drop(guard);
-
-    let data_dir = state.data_dir.clone();
-    let app_handle = app.clone();
-
-    std::thread::spawn(move || {
-        let mut last_emit = std::time::Instant::now();
-        let record = run_scan(&options, cancel_flag, |progress: ScanProgress| {
-            if progress.percent >= 100.0 || last_emit.elapsed().as_millis() >= 50 {
-                let _ = app_handle.emit("scan-progress", &progress);
-                last_emit = std::time::Instant::now();
+async fn start_scan(
+    app: AppHandle,
+    mode: String,
+    custom_path: Option<String>,
+    include_memory_scan: Option<bool>,
+    include_driver_audit: Option<bool>,
+) -> Result<String, String> {
+    run_blocking(app, false, move |state, app| {
+        let req = ScanRequest { mode, custom_path, include_memory_scan, include_driver_audit };
+        let sink: EventSink = Arc::new(move |ev| {
+            let sent = match ev {
+                ScanEvent::Progress(p) => app.emit("scan-progress", &p),
+                ScanEvent::Complete(record) => {
+                    if !record.startup_audit.is_empty() {
+                        STARTUP_CACHE.put(record.startup_audit.clone());
+                    }
+                    app.emit("scan-complete", &*record)
+                }
+                ScanEvent::Failed(msg) => app.emit("scan-failed", &msg),
+            };
+            if let Err(e) = sent {
+                diag::log(format!("error emitting scan event: {}", e));
             }
         });
-
-        if !record.startup_audit.is_empty() {
-            STARTUP_CACHE.put(record.startup_audit.clone());
-        }
-        {
-            let _w = write_lock();
-            if let Ok(store) = ScanHistoryStore::new(&data_dir) {
-                let _ = store.save_record(record.clone());
-            }
-        }
-
-        let _ = app_handle.emit("scan-complete", &record);
-        if let Ok(mut g) = app_handle.state::<AppState>().active_cancel.lock() {
-            *g = None;
-        }
-    });
-
-    Ok("started".to_string())
+        state.scans.start(req, sink).inspect_err(|e| diag::log(format!("start_scan rejected: {}", e)))
+    })
+    .await
 }
 
+/// Only flips an atomic flag, so it is safe to answer directly.
 #[tauri::command]
-async fn cancel_scan(app: AppHandle) -> Result<bool, String> {
-    run_blocking(app, false, move |state, _app| cancel_scan_impl(state)).await
+fn cancel_scan(state: tauri::State<'_, AppState>) -> bool {
+    state.scans.cancel()
 }
 
-fn cancel_scan_impl(state: &AppState) -> Result<bool, String> {
-    let guard = state
-        .active_cancel
-        .lock()
-        .map_err(|_| "Scanner state lock poisoned".to_string())?;
-    if let Some(ref flag) = *guard {
-        flag.store(true, Ordering::Relaxed);
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+/// Polled by the UI as a fallback in case an event is missed.
+#[tauri::command]
+fn get_scan_status(state: tauri::State<'_, AppState>) -> ScanSnapshot {
+    state.scans.snapshot()
 }
 
 #[tauri::command]
@@ -441,7 +330,7 @@ fn get_settings_impl(state: &AppState) -> Result<AppSettings, String> {
 
 #[tauri::command]
 async fn save_settings(app: AppHandle, settings: AppSettings) -> Result<AppSettings, String> {
-    run_blocking(app, true, move |state, _app| save_settings_impl(state, settings)).await
+    run_blocking(app, false, move |state, _app| save_settings_impl(state, settings)).await
 }
 
 fn save_settings_impl(state: &AppState, settings: AppSettings) -> Result<AppSettings, String> {
@@ -678,7 +567,7 @@ fn update_malware_hashes_feed_impl(state: &AppState) -> Result<MalwareHashStatus
 
 #[tauri::command]
 async fn allow_and_watch_detection(app: AppHandle, sha256: String, path: Option<String>, file_name: String, reason: Option<String>) -> Result<AllowlistEntry, String> {
-    run_blocking(app, true, move |state, _app| allow_and_watch_detection_impl(state, sha256, path, file_name, reason)).await
+    run_blocking(app, false, move |state, _app| allow_and_watch_detection_impl(state, sha256, path, file_name, reason)).await
 }
 
 fn allow_and_watch_detection_impl(state: &AppState, sha256: String, path: Option<String>, file_name: String, reason: Option<String>) -> Result<AllowlistEntry, String> {
@@ -687,6 +576,7 @@ fn allow_and_watch_detection_impl(state: &AppState, sha256: String, path: Option
         .unwrap_or_default();
     let yara = YaraEngine::shared(&settings.yara_rule_folders);
     let startup = cached_startup_audit();
+    let _w = write_lock("allowlist");
     let store = AllowlistStore::new(&state.data_dir).map_err(|e| e.to_string())?;
     let entry = store
         .allow_and_watch(
@@ -714,7 +604,7 @@ fn allow_and_watch_detection_impl(state: &AppState, sha256: String, path: Option
 
 #[tauri::command]
 async fn keep_safe_update_baseline(app: AppHandle, id: String) -> Result<AllowlistEntry, String> {
-    run_blocking(app, true, move |state, _app| keep_safe_update_baseline_impl(state, id)).await
+    run_blocking(app, false, move |state, _app| keep_safe_update_baseline_impl(state, id)).await
 }
 
 fn keep_safe_update_baseline_impl(state: &AppState, id: String) -> Result<AllowlistEntry, String> {
@@ -723,6 +613,7 @@ fn keep_safe_update_baseline_impl(state: &AppState, id: String) -> Result<Allowl
         .unwrap_or_default();
     let yara = YaraEngine::shared(&settings.yara_rule_folders);
     let startup = cached_startup_audit();
+    let _w = write_lock("allowlist");
     AllowlistStore::new(&state.data_dir)
         .and_then(|s| s.update_baseline(&id, Some(&*yara), &startup))
         .map_err(|e| e.to_string())
@@ -835,7 +726,7 @@ fn get_watch_status_impl(state: &AppState) -> WatchStatus {
 
 #[tauri::command]
 async fn set_watch_mode(app: AppHandle, enabled: bool) -> Result<WatchStatus, String> {
-    run_blocking(app, true, move |state, _app| set_watch_mode_impl(state, enabled)).await
+    run_blocking(app, false, move |state, _app| set_watch_mode_impl(state, enabled)).await
 }
 
 fn set_watch_mode_impl(state: &AppState, enabled: bool) -> Result<WatchStatus, String> {
@@ -849,7 +740,7 @@ fn set_watch_mode_impl(state: &AppState, enabled: bool) -> Result<WatchStatus, S
 
 #[tauri::command]
 async fn set_watch_paused(app: AppHandle, paused: bool) -> Result<WatchStatus, String> {
-    run_blocking(app, true, move |state, _app| set_watch_paused_impl(state, paused)).await
+    run_blocking(app, false, move |state, _app| set_watch_paused_impl(state, paused)).await
 }
 
 fn set_watch_paused_impl(state: &AppState, paused: bool) -> Result<WatchStatus, String> {
@@ -1193,6 +1084,7 @@ pub fn run() {
             get_default_scan_targets,
             start_scan,
             cancel_scan,
+            get_scan_status,
             get_scan_history,
             get_scan_by_id,
             get_startup_audit,

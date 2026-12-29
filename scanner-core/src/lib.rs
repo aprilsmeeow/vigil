@@ -3,6 +3,7 @@ pub mod archive;
 pub mod authenticode;
 pub mod behavior;
 pub mod cache;
+pub mod diag;
 pub mod drivers;
 pub mod etw;
 pub mod forensics;
@@ -22,6 +23,7 @@ pub mod report;
 pub mod reputation;
 pub mod resources;
 pub mod rules;
+pub mod scan_control;
 pub mod scanner;
 pub mod schedule;
 pub mod secrets;
@@ -139,7 +141,7 @@ mod tests {
         assert_eq!(record.status, ScanStatus::Completed);
         assert_eq!(record.files_scanned, 6);
         assert_eq!(record.threats_found, 4);
-        assert_eq!(progress_events, 6);
+        assert!(progress_events >= 6);
 
         // Verify every detection has classification, confidence, severity + reasoning, and resource access
         let mut saw_malicious = false;
