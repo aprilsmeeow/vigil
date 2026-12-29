@@ -61,7 +61,7 @@ pub fn generate_html_report(record: &ScanRecord) -> String {
             fam = esc_html(&family),
             conf = d.classification.confidence,
             sig = esc_html(&sig),
-            desc = esc_html(&d.description),
+            desc = esc_html(&describe(d)),
             path = esc_html(&d.file_path),
             sha = esc_html(&d.sha256),
             yara = yara,
@@ -221,7 +221,7 @@ pub fn generate_pdf_report(record: &ScanRecord) -> Vec<u8> {
                     false,
                 ));
             }
-            for w in wrap_text(&format!("Description: {}", d.description), 92) {
+            for w in wrap_text(&format!("Description: {}", describe(d)), 92) {
                 lines.push((w, false));
             }
             for w in wrap_text(&format!("Reasoning: {}", d.severity_reasoning.summary), 92) {
@@ -370,4 +370,11 @@ fn build_pdf_document(lines: &[(String, bool)]) -> Vec<u8> {
         .as_bytes(),
     );
     pdf
+}
+
+fn describe(d: &crate::models::Detection) -> String {
+    match &d.deletion {
+        Some(x) => format!("[{} at {}] {}", x.status, x.at, d.description),
+        None => d.description.clone(),
+    }
 }

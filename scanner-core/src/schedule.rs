@@ -232,7 +232,8 @@ fn register_windows_task(schedule: &ScanSchedule) -> Result<(), ScheduleError> {
     #[cfg(windows)]
     {
         use crate::proc::hidden_command;
-        let exe = std::env::current_exe()
+        let exe = crate::elevation::launcher_exe()
+            .ok_or(())
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "Vigil.exe".to_string());
         let tr = format!("\"{}\" --scheduled-scan {}", exe, schedule.id);

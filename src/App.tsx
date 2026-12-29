@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { pushProgress, setProgress } from "./progressStore";
+import { AdminModePrompt } from "./components/AdminMode";
 import { ViewSkeleton } from "./components/Skeleton";
 import {
   LayoutDashboard,
@@ -598,7 +599,7 @@ export function App() {
               </li>
               <li>No kernel driver or service</li>
               <li>No install/download blocking</li>
-              <li>Reversible quarantine only</li>
+              <li>Nothing deleted automatically</li>
             </ul>
           </div>
         </div>
@@ -606,6 +607,7 @@ export function App() {
 
       <main className="main-content">
         <TamperBanner status={startupIntegrity} />
+        <AdminModePrompt />
         <div className="view-anim" key={view}>
         {view === "dashboard" && rootkitAssessment?.should_show_guidance && (
           <OfflineScanCard assessment={rootkitAssessment} />
@@ -662,6 +664,7 @@ export function App() {
             onStopAndQuarantine={handleStopAndQuarantine}
             onScheduleRebootQuarantine={handleScheduleRebootQuarantine}
             onCancelPendingReboot={handleCancelPendingReboot}
+            onDeleted={refreshPersistence}
           />
         )}
 

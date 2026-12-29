@@ -96,6 +96,7 @@ export interface Detection {
   verdict?: ThreatVerdict;
   verdict_label?: string;
   harm_reasons?: CheatHarmReason[];
+  deletion?: { status: string; at: string; on_reboot: boolean; related: string[] } | null;
 }
 
 export interface LineageNode {
@@ -679,4 +680,31 @@ export interface MalwareHashStatus {
   source: string;
   updated_at: string;
   entry_count: number;
+}
+
+export interface AdminModeStatus {
+  supported: boolean;
+  state: "off" | "on" | "needs_refresh";
+  elevated: boolean;
+  copy_version: string | null;
+  current_version: string;
+  prompt_refresh: boolean;
+  error: string | null;
+}
+
+export interface DeletePlan {
+  path: string;
+  blocked_reason: string | null;
+  running: string[];
+  family: string[];
+}
+
+export interface DeleteResult {
+  deleted: boolean;
+  scheduled: boolean;
+  locked: boolean;
+  stopped: number;
+  related_deleted: string[];
+  skipped: string[];
+  message: string;
 }

@@ -418,6 +418,7 @@ pub fn driver_item_to_detection(item: &DriverAuditItem) -> Option<Detection> {
             verdict: if item.is_loldriver { ThreatVerdict::Harmful } else { ThreatVerdict::Suspicious },
             verdict_label: if item.is_loldriver { format!("Harmful (vulnerable driver: {})", item.name) } else { format!("Suspicious (unsigned driver: {})", item.name) },
             harm_reasons: vec![],
+            deletion: None,
     })
 }
 

@@ -198,7 +198,7 @@ pub fn stop_and_quarantine_file(
     }
 }
 
-fn terminate_pid(pid: u32) -> Result<(), String> {
+pub(crate) fn terminate_pid(pid: u32) -> Result<(), String> {
     #[cfg(windows)]
     {
         windows_proc::terminate(pid)

@@ -4,7 +4,6 @@ import { Skeleton } from "./Skeleton";
 import { createPortal } from "react-dom";
 import { Collapse, DUR, prefersReducedMotion, usePresence, useRetained } from "../motion";
 import {
-  Trash2,
   Eye,
   RotateCcw,
   ShieldAlert,
@@ -31,6 +30,7 @@ import type {
 } from "../types";
 import { getRunningProcessesForFile } from "../api";
 import { FamilyTree } from "./FamilyTree";
+import { ActionLegend, DeleteButton, DeleteDialog, useDeleteProtection, type DeleteTarget } from "./PermanentDelete";
 import { DetectionHistoryCard } from "./DetectionHistoryCard";
 import { AllowWatchIcon, HarmCategoryIcon, VerdictIcon } from "./VigilIcons";
 import { allowAndWatchDetection } from "../api";
@@ -50,6 +50,7 @@ interface ThreatsViewProps {
   onStopAndQuarantine: (detection: Detection) => Promise<StopAndQuarantineResult>;
   onScheduleRebootQuarantine: (detection: Detection) => Promise<PendingRebootEntry>;
   onCancelPendingReboot: (id: string) => Promise<void>;
+  onDeleted: () => Promise<void>;
 }
 
 
@@ -120,6 +121,7 @@ export function ThreatsView({
   onStopAndQuarantine,
   onScheduleRebootQuarantine,
   onCancelPendingReboot,
+  onDeleted,
 }: ThreatsViewProps) {
   const [tab, setTab] = useState<"detections" | "quarantine">("detections");
   const [confirmDet, setConfirmDet] = useState<Detection | null>(null);
@@ -201,6 +203,12 @@ export function ThreatsView({
   const detPage = usePaged(detections, 20, activeScan?.id);
   const noticePage = usePaged(archiveNotices, 10, activeScan?.id);
   const vaultPage = usePaged(quarantinedItems, 20);
+  const [deleteTarget, setDeleteTarget] = useState<DeleteTarget | null>(null);
+  const protection = useDeleteProtection(
+    tab === "detections"
+      ? detPage.items.filter((d) => !d.memory_info && !d.driver_info && !d.deletion).map((d) => d.archive_path ?? d.file_path)
+      : vaultPage.items.map((q) => q.original_path)
+  );
 
   const handleConfirmQuarantine = async () => {
     if (!confirmDet) return;
@@ -299,6 +307,8 @@ export function ThreatsView({
         </div>
       )}
 
+      {tab === "detections" && detections.length > 0 && <ActionLegend />}
+
       {tab === "detections" ? (
         detections.length === 0 ? (
           <div className="card empty-state">
@@ -384,6 +394,11 @@ export function ThreatsView({
                       {det.quarantined && (
                         <span className="badge badge-quarantined">Quarantined</span>
                       )}
+                      {det.deletion && (
+                        <span className="badge badge-quarantined" title={new Date(det.deletion.at).toLocaleString()}>
+                          {det.deletion.status}
+                        </span>
+                      )}
                       {pendingByPath.has(det.file_path.replace(/\//g, "\\").toLowerCase()) && (
                         <span className="badge badge-medium">
                           <RotateCw size={11} style={{ marginRight: 4 }} />
@@ -400,7 +415,7 @@ export function ThreatsView({
                         <Eye size={14} />
                         <span>Inspect</span>
                       </button>
-                      {!det.memory_info && !det.quarantined && (
+                      {!det.memory_info && !det.quarantined && !det.deletion && (
                         <button
                           className={`btn btn-sm btn-allow-watch${isWatched ? " is-watching" : ""}`}
                           disabled={isWatched || busyId === det.id}
@@ -430,6 +445,7 @@ export function ThreatsView({
                           <span>{isWatched ? "Watching" : "Allow & watch"}</span>
                         </button>
                       )}
+                      {!det.deletion && (<>
                       <button
                         className="btn btn-secondary btn-sm"
                         disabled={isWatched || busyId === det.id}
@@ -444,21 +460,35 @@ export function ThreatsView({
                           className="btn btn-secondary btn-sm"
                           disabled={busyId === det.id}
                           onClick={() => void openStopModal(det)}
-                          title="Stop running processes for this file and move to Quarantine (or schedule on reboot if locked)"
+                          title="Close the running program first, then quarantine"
                         >
                           <OctagonX size={14} />
                           <span>Stop &amp; Quarantine</span>
                         </button>
                       )}
                       <button
-                        className="btn btn-danger btn-sm"
+                        className="btn btn-primary btn-sm"
                         disabled={det.quarantined || busyId === det.id}
                         onClick={() => setConfirmDet(det)}
-                        title="Moves file to reversible Quarantine Vault (never hard-deletes)"
+                        title="Move to Vigil's vault, restorable anytime"
                       >
-                        <Trash2 size={14} />
-                        <span>{det.quarantined ? "Quarantined" : "Delete"}</span>
+                        <Archive size={14} />
+                        <span>{det.quarantined ? "Quarantined" : "Quarantine"}</span>
                       </button>
+                      {!det.memory_info && !det.quarantined && activeScan && (
+                        <DeleteButton
+                          busy={busyId === det.id}
+                          blocked={det.driver_info ? "Kernel drivers can't be deleted here." : protection[det.archive_path ?? det.file_path]}
+                          onClick={() => {
+                            const path = det.archive_path ?? det.file_path;
+                            setDeleteTarget({
+                              kind: "file", scanId: activeScan.id, detectionId: det.id, path, archive: !!det.archive_path,
+                              name: det.archive_path ? path.split(/[\\/]/).pop() || path : det.file_name,
+                            });
+                          }}
+                        />
+                      )}
+                      </>)}
                     </div>
                   </div>
 
@@ -541,7 +571,7 @@ export function ThreatsView({
                     </div>
                   )}
 
-                  <FamilyTree
+                  {!det.deletion && <FamilyTree
                     detection={det}
                     allDetections={detections}
                     quarantinedItems={quarantinedItems}
@@ -557,7 +587,7 @@ export function ThreatsView({
                         setFeedback(`Family quarantine failed: ${String(err)}`);
                       }
                     }}
-                  />
+                  />}
 
                   {!det.memory_info && <DetectionHistoryCard detection={det} />}
 
@@ -631,7 +661,7 @@ export function ThreatsView({
         )
       ) : quarantinedItems.length === 0 && pendingRebootItems.length === 0 ? (
         <div className="card empty-state">
-          Quarantine Vault is empty. Clicking <strong>Delete</strong> on a detection safely moves it here with a restore path.
+          Quarantine Vault is empty. Clicking <strong>Quarantine</strong> on a detection safely moves it here with a restore path.
         </div>
       ) : (
         <div className="threat-list">
@@ -723,6 +753,16 @@ export function ThreatsView({
                     <RotateCcw size={14} />
                     <span>{busyId === item.id ? "Restoring…" : "Restore"}</span>
                   </button>
+                  <DeleteButton
+                    busy={busyId === item.id}
+                    blocked={protection[item.original_path]}
+                    onClick={() => setDeleteTarget({
+                      kind: "vault", id: item.id, name: item.file_name, path: item.original_path,
+                      family: item.family_group_id
+                        ? quarantinedItems.filter((q) => q.id !== item.id && q.family_group_id === item.family_group_id).map((q) => q.original_path)
+                        : [],
+                    })}
+                  />
                 </div>
               </div>
               <p className="threat-desc">{item.description}</p>
@@ -742,6 +782,15 @@ export function ThreatsView({
         </div>
       )}
 
+      <DeleteDialog
+        target={deleteTarget}
+        onClose={() => setDeleteTarget(null)}
+        onDone={(msg) => {
+          setFeedback(msg);
+          void onDeleted();
+        }}
+      />
+
       {/* Quarantine Confirmation Modal */}
       {confirmPresence.mounted && confirmShown && (
         <div className={confirmPresence.shown ? "modal-backdrop is-open" : "modal-backdrop"} onClick={() => setConfirmDet(null)}>
@@ -749,8 +798,8 @@ export function ThreatsView({
             <h3>{confirmShown.archive_path ? "Quarantine Outer Archive?" : "Quarantine File?"}</h3>
             <p>
               {confirmShown.archive_path
-                ? "This detection lives inside an archive. Vigil will move the entire archive into the reversible Quarantine Vault (never hard-deletes) so it can be restored intact."
-                : `Vigil never hard-deletes files. Moving ${confirmShown.file_name} to the Quarantine Vault neutralizes it while keeping a verified SHA-256 copy you can restore anytime.`}
+                ? "This detection lives inside an archive. Vigil will move the entire archive into the reversible Quarantine Vault so it can be restored intact."
+                : `Moving ${confirmShown.file_name} to the Quarantine Vault neutralizes it while keeping a verified SHA-256 copy you can restore anytime.`}
             </p>
             <div className="mono-path modal-path">
               {confirmShown.archive_path ?? confirmShown.file_path}
@@ -760,11 +809,11 @@ export function ThreatsView({
                 Cancel
               </button>
               <button
-                className="btn btn-danger"
+                className="btn btn-primary"
                 onClick={handleConfirmQuarantine}
                 disabled={busyId === confirmShown.id}
               >
-                <Trash2 size={14} />
+                <Archive size={14} />
                 <span>{busyId === confirmShown.id ? "Quarantining…" : "Move to Quarantine"}</span>
               </button>
             </div>

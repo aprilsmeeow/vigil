@@ -16,15 +16,64 @@ pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Callers must not set their own creation flags, which would replace this one.
 pub fn hidden_command(program: impl AsRef<OsStr>) -> Command {
     #[allow(unused_mut)]
-    let mut cmd = Command::new(program);
+    let mut cmd = Command::new(resolve(program.as_ref()));
     // Never inherit stdin; callers that feed input override this explicitly.
     cmd.stdin(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
+        // Children of an elevated Vigil must not pick up tools or modules from user-writable folders.
+        if let (true, Some((win, sys))) = (crate::behavior::is_process_elevated(), system_dirs()) {
+            let ps = sys.join("WindowsPowerShell").join("v1.0");
+            cmd.env("PATH", format!("{};{};{};{}", sys.display(), win.display(), sys.join("Wbem").display(), ps.display()));
+            cmd.env("PSModulePath", ps.join("Modules"));
+            cmd.env("SystemRoot", win).env("windir", win).env("ComSpec", sys.join("cmd.exe"));
+            cmd.env_remove("CURL_HOME").env_remove("XDG_CONFIG_HOME");
+            cmd.current_dir(sys);
+        }
     }
     cmd
+}
+
+/// Windows and System32 directories, asked from the OS rather than read from the environment.
+#[cfg(windows)]
+pub fn system_dirs() -> Option<&'static (std::path::PathBuf, std::path::PathBuf)> {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
+    static D: std::sync::OnceLock<Option<(std::path::PathBuf, std::path::PathBuf)>> = std::sync::OnceLock::new();
+    D.get_or_init(|| {
+        let get = |f: unsafe extern "system" fn(*mut u16, u32) -> u32| {
+            let mut b = [0u16; 520];
+            let n = unsafe { f(b.as_mut_ptr(), b.len() as u32) } as usize;
+            (n > 0 && n < b.len()).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&b[..n])))
+        };
+        Some((get(GetWindowsDirectoryW)?, get(GetSystemDirectoryW)?))
+    })
+    .as_ref()
+}
+
+/// Maps a bare tool name to its fixed location under System32.
+pub fn system_tool(name: &str) -> Option<String> {
+    if name.is_empty() || name.contains(['\\', '/', ':']) {
+        return None;
+    }
+    let low = name.to_ascii_lowercase();
+    let stem = low.strip_suffix(".exe").unwrap_or(&low);
+    Some(match stem {
+        "powershell" => "WindowsPowerShell\\v1.0\\powershell.exe".into(),
+        _ => format!("{}.exe", stem),
+    })
+}
+
+fn resolve(program: &OsStr) -> std::ffi::OsString {
+    #[cfg(windows)]
+    if let (Some((_, sys)), Some(rel)) = (system_dirs(), program.to_str().and_then(system_tool)) {
+        let full = sys.join(rel);
+        if full.is_file() {
+            return full.into_os_string();
+        }
+    }
+    program.to_os_string()
 }
 
 /// Like Command::output, but kills the child and returns an error after the timeout.

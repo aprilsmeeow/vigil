@@ -1072,6 +1072,7 @@ pub fn process_guard_events(
             verdict: ThreatVerdict::Harmful,
             verdict_label: "Harmful (Sentry guard violation)".to_string(),
             harm_reasons: vec![],
+            deletion: None,
         };
         // Family Tree link where available (runtime spawn/drop edges, copies, embedded payloads)
         {

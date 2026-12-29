@@ -438,7 +438,14 @@ pub fn is_process_elevated() -> bool {
 /// "Relaunch as Administrator". Never called automatically.
 #[cfg(windows)]
 pub fn relaunch_as_admin() -> Result<(), String> {
+    relaunch_as_admin_with("")
+}
+
+/// Same UAC relaunch, passing fixed arguments to the elevated instance.
+#[cfg(windows)]
+pub fn relaunch_as_admin_with(args: &str) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
+    let params: Vec<u16> = args.encode_utf16().chain(Some(0)).collect();
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
 
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
@@ -452,7 +459,7 @@ pub fn relaunch_as_admin() -> Result<(), String> {
             std::ptr::null_mut(),
             verb.as_ptr(),
             file.as_ptr(),
-            std::ptr::null(),
+            if args.is_empty() { std::ptr::null() } else { params.as_ptr() },
             std::ptr::null(),
             1,
         )
@@ -461,6 +468,11 @@ pub fn relaunch_as_admin() -> Result<(), String> {
         return Err("UAC elevation was cancelled or failed".to_string());
     }
     Ok(())
+}
+
+#[cfg(not(windows))]
+pub fn relaunch_as_admin_with(_args: &str) -> Result<(), String> {
+    relaunch_as_admin()
 }
 
 #[cfg(not(windows))]
@@ -912,6 +924,7 @@ pub fn evaluate_behavior_events(
             verdict: ThreatVerdict::Harmful,
             verdict_label: "Harmful (runtime behavior violation)".to_string(),
             harm_reasons: vec![],
+            deletion: None,
     };
 
     // Attach a Family Tree built from the recorded runtime edges (+ dropped-file scan results)

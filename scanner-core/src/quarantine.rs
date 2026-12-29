@@ -1,4 +1,5 @@
-//! Reversible Quarantine Vault (never hard-deletes).
+//! Reversible Quarantine Vault. Quarantining never destroys data; only an explicit,
+//! user-confirmed delete_permanently() does.
 //! Moves detected files into an isolated vault directory neutralized with a magic header
 //! and per-entry key stream so they cannot be executed accidentally, while preserving
 //! exact SHA-256 integrity and metadata for clean byte-for-byte restoration.
@@ -72,7 +73,7 @@ impl QuarantineVault {
     }
 
     /// Quarantine a file by neutralizing its bytes into the vault and removing the original path.
-    /// Never hard-deletes: the file remains recoverable via `restore()`.
+    /// The file remains recoverable via `restore()`.
     pub fn quarantine_file(
         &self,
         original_path: &Path,
@@ -230,6 +231,25 @@ impl QuarantineVault {
             }
         }
         self.save_manifest(&entries)
+    }
+
+    /// Destroys one vault entry. Call only after the user confirms.
+    pub fn delete_permanently(&self, id: &str) -> Result<QuarantineEntry, QuarantineError> {
+        let mut entries = self.list()?;
+        let pos = entries.iter().position(|e| e.id == id).ok_or_else(|| QuarantineError::EntryNotFound(id.to_string()))?;
+        let entry = entries.remove(pos);
+        // The manifest is user-writable, so only ever remove a plain .qvault file inside the vault.
+        let name = entry.vault_file_name.as_str();
+        if !name.ends_with(".qvault") || name.contains(['/', '\\', ':']) || name.starts_with('.') {
+            return Err(QuarantineError::CorruptVaultFile);
+        }
+        match fs::remove_file(self.vault_dir.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        self.save_manifest(&entries)?;
+        Ok(entry)
     }
 
     /// Restore a quarantined file byte-for-byte to its original path, verifying SHA-256.

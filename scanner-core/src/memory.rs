@@ -21,7 +21,7 @@ use uuid::Uuid;
 pub const MAX_REGION_READ_BYTES: usize = 4 * 1024 * 1024; // 4 MB cap per region
 pub const MAX_PROCESS_READ_BYTES: usize = 32 * 1024 * 1024; // 32 MB cap per process
 
-const ANTICHEAT_MARKERS: &[&str] = &[
+pub(crate) const ANTICHEAT_MARKERS: &[&str] = &[
     "easyanticheat",
     "eac_launcher",
     "battleye",
@@ -40,7 +40,7 @@ const ANTICHEAT_MARKERS: &[&str] = &[
     "robloxplayerbeta",
 ];
 
-const PROTECTED_GAMES: &[&str] = &[
+pub(crate) const PROTECTED_GAMES: &[&str] = &[
     "aces.exe", // War Thunder
     "valorant-win64-shipping.exe",
     "fortniteclient-win64-shipping.exe",
@@ -362,6 +362,7 @@ pub fn analyze_memory_region(
             verdict: ThreatVerdict::Harmful,
             verdict_label: "Harmful (injected executable memory)".to_string(),
             harm_reasons: vec![],
+            deletion: None,
     })
 }
 

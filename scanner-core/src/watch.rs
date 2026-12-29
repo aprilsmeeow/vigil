@@ -199,6 +199,7 @@ pub fn handle_watched_file_event(
                         verdict: ThreatVerdict::Suspicious,
                         verdict_label: "Suspicious (safe file drift)".to_string(),
                         harm_reasons: vec![],
+                        deletion: None,
                     };
                     findings.push(det);
                 }
@@ -252,14 +253,24 @@ pub fn default_watch_folders(sandbox_root: Option<&Path>) -> Vec<String> {
 
 /// Opt-in HKCU Run entry to start Vigil in system tray at sign-in (OFF by default; visible & removable).
 pub fn set_start_in_tray_at_signin(enable: bool) -> Result<(), String> {
+    if enable {
+        let exe = crate::elevation::launcher_exe().unwrap_or_else(|| PathBuf::from("Vigil.exe"));
+        return set_tray_autostart_for(&exe);
+    }
+    write_run_key(None)
+}
+
+pub fn set_tray_autostart_for(exe: &Path) -> Result<(), String> {
+    write_run_key(Some(exe))
+}
+
+fn write_run_key(target: Option<&Path>) -> Result<(), String> {
     #[cfg(windows)]
     {
         use crate::proc::hidden_command;
         const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-        if enable {
-            let exe = std::env::current_exe()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_else(|_| "Vigil.exe".to_string());
+        if let Some(target) = target {
+            let exe = target.to_string_lossy();
             let val = format!("\"{}\" --tray", exe);
             let out = crate::proc::output_timeout(
                 hidden_command("reg").args(["add", RUN_KEY, "/v", "VigilTray", "/t", "REG_SZ", "/d", &val, "/f"]),
@@ -279,7 +290,7 @@ pub fn set_start_in_tray_at_signin(enable: bool) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = enable;
+        let _ = target;
         Ok(())
     }
 }

@@ -39,6 +39,7 @@ const requests = createRequestCache();
 
 const READ_COMMANDS = new Set([
   "get_default_scan_targets",
+  "get_admin_mode",
   "get_scan_history",
   "get_scan_status",
   "get_startup_audit",
@@ -702,4 +703,54 @@ export async function allowAndWatchDetection(params: {
     fileName: params.file_name,
     reason: params.reason ?? null,
   });
+}
+
+// Browser preview keeps a simulated admin mode in memory.
+const previewAdmin: import("./types").AdminModeStatus = {
+  supported: true, state: "off", elevated: false, copy_version: null,
+  current_version: "1.2.5", prompt_refresh: false, error: null,
+};
+
+export async function getAdminMode(): Promise<import("./types").AdminModeStatus> {
+  if (!isTauriRuntime()) return { ...previewAdmin };
+  return invoke("get_admin_mode");
+}
+
+/** Resolves true when Vigil is restarting to apply the change. */
+export async function setAdminMode(enabled: boolean): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    previewAdmin.state = enabled ? "on" : "off";
+    previewAdmin.copy_version = enabled ? previewAdmin.current_version : null;
+    return false;
+  }
+  return invoke<boolean>("set_admin_mode", { enabled });
+}
+
+export async function dismissAdminRefresh(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return invoke<void>("dismiss_admin_refresh");
+}
+
+type DeletePlanT = import("./types").DeletePlan;
+type DeleteResultT = import("./types").DeleteResult;
+const PREVIEW_NO_DELETE = "Permanent delete is only available in the Windows app.";
+
+export async function checkDeleteProtection(paths: string[]): Promise<(string | null)[]> {
+  if (!isTauriRuntime()) return paths.map(() => null);
+  return requests.read("del:" + paths.join("|"), () => tauriInvoke<(string | null)[]>("check_delete_protection", { paths }));
+}
+
+export async function planPermanentDelete(scanId: string, detectionId: string, path: string): Promise<DeletePlanT> {
+  if (!isTauriRuntime()) return { path, blocked_reason: null, running: [], family: [] };
+  return tauriInvoke<DeletePlanT>("plan_permanent_delete", { scanId, detectionId });
+}
+
+export async function deletePermanently(scanId: string, detectionId: string, includeFamily: boolean, onReboot: boolean): Promise<DeleteResultT> {
+  if (!isTauriRuntime()) throw PREVIEW_NO_DELETE;
+  return invoke<DeleteResultT>("delete_permanently", { scanId, detectionId, includeFamily, onReboot });
+}
+
+export async function deleteQuarantinedPermanently(id: string, includeFamily: boolean): Promise<DeleteResultT> {
+  if (!isTauriRuntime()) throw PREVIEW_NO_DELETE;
+  return invoke<DeleteResultT>("delete_quarantined_permanently", { id, includeFamily });
 }

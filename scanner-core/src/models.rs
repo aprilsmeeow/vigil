@@ -374,6 +374,20 @@ pub struct Detection {
     /// Specific cheat-harm / stealer / exfil reasons when present
     #[serde(default)]
     pub harm_reasons: Vec<CheatHarmReason>,
+    /// Set when the user permanently deleted this file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletion: Option<DeletionRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeletionRecord {
+    /// "Deleted permanently" or "Scheduled for permanent deletion on reboot"
+    pub status: String,
+    pub at: String,
+    #[serde(default)]
+    pub on_reboot: bool,
+    #[serde(default)]
+    pub related: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

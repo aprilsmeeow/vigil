@@ -401,6 +401,7 @@ pub fn build_safe_file_drift_detection(
         verdict: ThreatVerdict::Suspicious,
         verdict_label: "Suspicious (safe file changed since baseline)".to_string(),
         harm_reasons: vec![],
+        deletion: None,
     }
 }
 

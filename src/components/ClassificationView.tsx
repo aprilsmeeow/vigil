@@ -65,7 +65,7 @@ export function ClassificationView({
       <div className="policy-banner">
         <ShieldCheck size={16} />
         <span>
-          <strong>Never auto-deleted:</strong> Vigil classifies threats for your review only. Files are never removed automatically—quarantine happens only when you explicitly click Delete in Threats.
+          <strong>Never auto-deleted:</strong> Nothing is ever deleted automatically. Quarantine is reversible, and a file is deleted permanently only when you click Delete permanently in Threats and confirm.
         </span>
       </div>
 

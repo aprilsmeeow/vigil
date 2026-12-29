@@ -92,6 +92,31 @@ impl ScanHistoryStore {
         Ok(())
     }
 
+    /// Records a permanent deletion on every matching detection. sha256, when given, limits
+    /// direct matches to the same content.
+    pub fn mark_deleted(&self, file_path: &str, sha256: Option<&str>, rec: &crate::models::DeletionRecord) -> Result<(), HistoryError> {
+        let mut records = self.list()?;
+        let mut changed = false;
+        let key = crate::lineage::norm(file_path);
+        for r in &mut records {
+            for d in &mut r.detections {
+                let direct = d.archive_path.is_none() && crate::lineage::norm(&d.file_path) == key
+                    && sha256.map_or(true, |h| h.is_empty() || d.sha256.is_empty() || d.sha256.eq_ignore_ascii_case(h));
+                let outer = d.archive_path.as_deref().is_some_and(|a| crate::lineage::norm(a) == key);
+                if direct || outer {
+                    d.deletion = Some(rec.clone());
+                    d.quarantined = false;
+                    d.quarantine_id = None;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.write_all(&records)?;
+        }
+        Ok(())
+    }
+
     pub fn mark_allowlisted(&self, sha256: &str, is_safe: bool) -> Result<(), HistoryError> {
         let mut records = self.list()?;
         let mut changed = false;

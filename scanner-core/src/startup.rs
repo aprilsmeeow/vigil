@@ -481,6 +481,7 @@ fn collect_windows_startup_entries() -> Vec<RawStartupEntry> {
             let xml = String::from_utf8_lossy(&res.stdout);
             for chunk in xml.split("<Task ").skip(1).take(60) {
                 if let Some(cmd) = extract_xml_tag(chunk, "Command") {
+                    let cmd = cmd.trim_matches('"').to_string();
                     let args = extract_xml_tag(chunk, "Arguments").unwrap_or_default();
                     let full_cmd = if args.is_empty() {
                         cmd.clone()

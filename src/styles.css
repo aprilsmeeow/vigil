@@ -2734,3 +2734,34 @@ input[type="checkbox"]:focus-visible {
   color: var(--text-secondary);
 }
 .pager-info { font-variant-numeric: tabular-nums; }
+
+/* Always run as admin */
+.admin-mode {
+  padding: 12px 14px;
+  margin-bottom: 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-card-elevated);
+}
+.admin-mode-row { display: flex; align-items: center; gap: 12px; }
+.admin-mode-row button { flex-shrink: 0; }
+.admin-mode-icon { color: var(--cyan); flex-shrink: 0; }
+.admin-mode-text { flex: 1; min-width: 0; }
+.admin-mode-title { display: flex; align-items: center; gap: 8px; font-weight: 600; }
+.admin-mode-text .admin-mode-title { font-size: 13px; }
+.admin-mode-text p { margin: 4px 0 0; font-size: 12px; line-height: 1.45; color: var(--text-secondary); }
+.admin-mode-error { margin-top: 8px; font-size: 12px; color: #fda4af; }
+.admin-mode-notice { display: flex; align-items: center; gap: 10px; margin-bottom: 14px; }
+.switch-btn:disabled { opacity: 0.6; }
+
+/* Permanent delete */
+.btn-delete { background: transparent; border: 1px solid rgba(244, 63, 94, 0.55); color: #fb7185; }
+.btn-delete:hover:not(:disabled) { background: rgba(244, 63, 94, 0.12); }
+.delete-wrap { display: inline-flex; }
+.delete-wrap .btn:disabled { pointer-events: none; }
+.action-legend-toggle { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--text-secondary); }
+.action-legend-list { display: grid; grid-template-columns: max-content 1fr; gap: 6px 14px; margin: 10px 0 0; font-size: 12px; }
+.action-legend-list dt { font-weight: 600; }
+.action-legend-list dd { margin: 0; color: var(--text-secondary); }
+.delete-family { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
+.delete-family-list { margin: 8px 0 0; padding-left: 20px; max-height: 140px; overflow: auto; font-size: 11px; word-break: break-all; }

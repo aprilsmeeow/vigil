@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Skeleton } from "./Skeleton";
+import { AdminModeSetting } from "./AdminMode";
 import {
   X,
   KeyRound,
@@ -148,6 +149,8 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
             <X size={18} />
           </button>
         </div>
+
+        <AdminModeSetting />
 
         <div className="subtab-row" style={{ marginBottom: 14, flexWrap: "wrap" }}>
           <button

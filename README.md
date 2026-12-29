@@ -2,7 +2,7 @@
 
 **Free, lightweight Windows security that stays out of your way — built for gamers who run cheats and for anyone who just wants a clean PC, with no subscription or nagging.**
 
-Vigil is an open-source (GPL-3.0) malware and cheat-loader scanner for Windows 11. It scans on-demand by default with zero background footprint, never installs a kernel driver, never blocks your downloads or game installs, and never deletes files permanently — every removal goes through a reversible Quarantine Vault.
+Vigil is an open-source (GPL-3.0) malware and cheat-loader scanner for Windows 11. It scans on-demand by default with zero background footprint, never installs a kernel driver, never blocks your downloads or game installs, and never deletes anything automatically. Quarantine moves files to a reversible vault. A file is deleted permanently only when you click **Delete permanently** and confirm.
 
 ## What it does
 
@@ -12,6 +12,7 @@ Vigil is an open-source (GPL-3.0) malware and cheat-loader scanner for Windows 1
 - **Broad offline detection:** Ships with **303** GPL-3.0-compatible YARA rules (curated from YARA-Forge Core plus Vigil's cheat-harm rules), **15,000** active malware SHA-256 hashes, and **2,246** vulnerable BYOVD drivers from LOLDrivers — all scanned locally with manual, user-triggered updates and optional free hash-only VirusTotal / MalwareBazaar lookups.
 - **Packer-friendly scoring:** Packers like Themida, VMProtect, and UPX are scored **Low (Informational)** on their own unless harmful traits are also present.
 - **Forensic History, Family Tree & Remediation:** Per-detection timeline (Prefetch, Amcache, ShimCache, Event Logs, Path history via NTFS USN journal & Zone.Identifier), Family Tree drop/copy/persistence graph, Stop & Quarantine, Quarantine on reboot, tamper checks, and offline scan guidance (including bootable USB rescue scanner steps when Microsoft Defender isn't installed).
+- **Optional admin mode:** Turn on **Always run as admin (no prompt)** in Settings to open Vigil elevated without a UAC prompt each time. Vigil keeps a protected copy in Program Files so other programs can't hijack it.
 
 ## Windows SmartScreen warning
 

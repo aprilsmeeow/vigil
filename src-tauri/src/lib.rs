@@ -1,3 +1,5 @@
+use scanner_core::deletion;
+use scanner_core::elevation;
 use chrono::Utc;
 use directories::ProjectDirs;
 use scanner_core::allowlist::AllowlistStore;
@@ -278,6 +280,28 @@ fn quarantine_threat_impl(state: &AppState, file_path: String, classification_la
         let _ = store.mark_quarantined(&file_path, Some(entry.id.clone()));
     }
     Ok(entry)
+}
+
+#[tauri::command]
+async fn check_delete_protection(app: AppHandle, paths: Vec<String>) -> Result<Vec<Option<String>>, String> {
+    run_blocking(app, false, move |st, _| Ok(deletion::check_paths(&paths, &st.data_dir))).await
+}
+
+#[tauri::command]
+async fn plan_permanent_delete(app: AppHandle, scan_id: String, detection_id: String) -> Result<deletion::DeletePlan, String> {
+    run_blocking(app, false, move |st, _| deletion::plan(&st.data_dir, &st.vault_dir, &scan_id, &detection_id)).await
+}
+
+/// Only called from the confirmation dialog.
+#[tauri::command]
+async fn delete_permanently(app: AppHandle, scan_id: String, detection_id: String, include_family: bool, on_reboot: bool) -> Result<deletion::DeleteResult, String> {
+    run_blocking(app, true, move |st, _| deletion::delete_detection(&st.data_dir, &st.vault_dir, &scan_id, &detection_id, include_family, on_reboot)).await
+}
+
+/// Only called from the confirmation dialog.
+#[tauri::command]
+async fn delete_quarantined_permanently(app: AppHandle, id: String, include_family: bool) -> Result<deletion::DeleteResult, String> {
+    run_blocking(app, true, move |st, _| deletion::delete_vault_entry(&st.data_dir, &st.vault_dir, &id, include_family)).await
 }
 
 #[tauri::command]
@@ -607,6 +631,7 @@ fn allow_and_watch_detection_impl(state: &AppState, sha256: String, path: Option
         let _ = s_store.update(|s| {
             s.watch_mode_enabled = true;
         });
+        elevation::reconcile(&state.data_dir);
     }
     Ok(entry)
 }
@@ -745,6 +770,7 @@ fn set_watch_mode_impl(state: &AppState, enabled: bool) -> Result<WatchStatus, S
         .set_watch_mode(Some(enabled))
         .map_err(|e| e.to_string())?;
     state.etw.reconcile(&s, &state.data_dir, &state.vault_dir);
+    let _ = elevation::sync_autostart(s.start_in_tray_at_signin, s.watch_mode_enabled);
     Ok(build_watch_status(&state.data_dir, &state.etw))
 }
 
@@ -768,12 +794,38 @@ async fn set_start_in_tray(app: AppHandle, enabled: bool) -> Result<WatchStatus,
 }
 
 fn set_start_in_tray_impl(state: &AppState, enabled: bool) -> Result<WatchStatus, String> {
-    set_start_in_tray_at_signin(enabled)?;
     let store = SettingsStore::new(&state.data_dir).map_err(|e| e.to_string())?;
+    let sentry = store.load().map(|s| s.watch_mode_enabled).unwrap_or(false);
+    if !elevation::sync_autostart(enabled, sentry)? {
+        set_start_in_tray_at_signin(enabled)?;
+    }
     store
         .update(|s| s.start_in_tray_at_signin = enabled)
         .map_err(|e| e.to_string())?;
     Ok(build_watch_status(&state.data_dir, &state.etw))
+}
+
+#[tauri::command]
+async fn get_admin_mode(app: AppHandle) -> Result<elevation::AdminStatus, String> {
+    run_blocking(app, false, |state, _| Ok(elevation::status(&state.data_dir))).await
+}
+
+#[tauri::command]
+async fn set_admin_mode(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    run_blocking(app, false, move |state, app| {
+        let exiting = elevation::toggle(&state.data_dir, enabled)?;
+        if exiting {
+            state.explicit_quit.store(true, Ordering::SeqCst);
+            app.exit(0);
+        }
+        Ok(exiting)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn dismiss_admin_refresh(app: AppHandle) -> Result<(), String> {
+    run_blocking(app, false, |state, _| elevation::dismiss_refresh(&state.data_dir)).await
 }
 
 #[tauri::command]
@@ -1031,11 +1083,27 @@ fn run_defender_offline_scan_impl() -> Result<String, String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let base_dir = ProjectDirs::from("com", "vigil", "Vigil")
+        .map(|p| p.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("vigil-scanner"));
+    let start_in_tray = match elevation::boot(&base_dir) {
+        elevation::Boot::Exit => return,
+        elevation::Boot::Run { tray } => tray,
+    };
+    let mut context = tauri::generate_context!();
+    if start_in_tray {
+        context.config_mut().app.windows.clear();
+    }
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::new())
         .setup(|app| {
+            let handle = app.handle().clone();
+            elevation::on_activate(move || {
+                let h = handle.clone();
+                let _ = handle.run_on_main_thread(move || ensure_main_window(&h, None));
+            });
             let open_item = MenuItem::with_id(app, "open", "Open Vigil", true, None::<&str>)?;
             let pause_item =
                 MenuItem::with_id(app, "pause", "Pause / Resume Sentry", true, None::<&str>)?;
@@ -1131,6 +1199,13 @@ pub fn run() {
             set_watch_paused,
             set_start_in_tray,
             relaunch_vigil_as_admin,
+            get_admin_mode,
+            check_delete_protection,
+            plan_permanent_delete,
+            delete_permanently,
+            delete_quarantined_permanently,
+            set_admin_mode,
+            dismiss_admin_refresh,
             get_detection_history,
             get_running_processes_for_file,
             stop_and_quarantine,
@@ -1141,10 +1216,10 @@ pub fn run() {
             get_rootkit_assessment,
             run_defender_offline_scan,
         ])
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("error while building Vigil Tauri application");
 
-    app.run(|app_handle, event| {
+    app.run(move |app_handle, event| {
         if let RunEvent::ExitRequested { api, .. } = event {
             let st = app_handle.state::<AppState>();
             if !st.explicit_quit.load(Ordering::SeqCst) {
@@ -1152,7 +1227,7 @@ pub fn run() {
                     .and_then(|s| s.load())
                     .map(|s| s.watch_mode_enabled)
                     .unwrap_or(false);
-                if watch_on {
+                if watch_on || start_in_tray {
                     // Window is already destroyed (WebView2 memory freed); keep tray alive.
                     api.prevent_exit();
                     return;

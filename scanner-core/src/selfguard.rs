@@ -33,6 +33,9 @@ fn own() -> &'static Own {
             if let Some(d) = exe_path.as_deref().and_then(install_dir_for) {
                 dirs.push(norm(&d));
             }
+            if let Some(d) = crate::elevation::protected_dir() {
+                dirs.push(norm(&d));
+            }
             if let Ok(local) = std::env::var("LOCALAPPDATA") {
                 dirs.push(norm(&Path::new(&local).join("Vigil")));
             }

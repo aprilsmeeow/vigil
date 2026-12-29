@@ -277,12 +277,33 @@ fn tracked_files_for_install(data_dir: &Path) -> BTreeMap<String, String> {
     map
 }
 
+/// Admin mode runs the same build from a second location. Keep checking the recorded exe
+/// where it was installed, and forget the protected copy once admin mode removed it.
+pub fn follow_moved_exe(saved: &IntegrityManifest, current: &mut BTreeMap<String, String>, removed_ok: impl Fn(&Path) -> bool) {
+    let keys: Vec<String> = saved.files.keys().filter(|k| !current.contains_key(*k)).cloned().collect();
+    for k in keys {
+        let p = Path::new(&k);
+        if !k.to_ascii_lowercase().ends_with(".exe") {
+            continue;
+        }
+        match fs::read(p) {
+            Ok(b) => {
+                current.insert(k, sha256_hex(&b));
+            }
+            Err(_) if removed_ok(p) && !p.exists() => {
+                current.insert(k.clone(), saved.files[&k].clone());
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 pub fn run_startup_integrity_check(data_dir: &Path, app_version: &str) -> StartupIntegrityStatus {
     let _ = fs::create_dir_all(data_dir);
     let unexpected = check_and_mark_session_start(data_dir, std::process::id());
     let secret = read_or_create_integrity_secret(data_dir).unwrap_or_else(|_| "fallback-local".to_string());
 
-    let current_hashes = tracked_files_for_install(data_dir);
+    let mut current_hashes = tracked_files_for_install(data_dir);
     let manifest_path = data_dir.join(INTEGRITY_MANIFEST_FILE);
 
     let tamper_findings = if let Ok(raw) = fs::read_to_string(&manifest_path) {
@@ -295,6 +316,9 @@ pub fn run_startup_integrity_check(data_dir: &Path, app_version: &str) -> Startu
                 }
                 Vec::new()
             } else {
+                if verify_manifest_hmac(&saved, secret.as_bytes()) {
+                    follow_moved_exe(&saved, &mut current_hashes, crate::elevation::is_protected_path);
+                }
                 verify_integrity_files(&saved, &current_hashes, secret.as_bytes())
             }
         } else {

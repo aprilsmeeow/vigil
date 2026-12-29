@@ -372,6 +372,7 @@ pub fn scan_single_file_full(
             verdict: hit.verdict,
             verdict_label: hit.verdict_label,
             harm_reasons: hit.harm_reasons,
+            deletion: None,
         }),
         false,
     )
@@ -466,6 +467,7 @@ fn scan_archive_file(
                 verdict: hit.verdict,
                 verdict_label: hit.verdict_label,
                 harm_reasons: hit.harm_reasons,
+                deletion: None,
             });
         }
     }
