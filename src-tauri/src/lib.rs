@@ -949,12 +949,23 @@ fn spawn_passive_watch_loop(app: AppHandle, data_dir: PathBuf, vault_dir: PathBu
                 .show();
         }));
 
+        let mut cached_settings: Option<(Instant, AppSettings)> = None;
         loop {
-            let settings = SettingsStore::new(&data_dir)
-                .and_then(|s| s.load())
-                .unwrap_or_default();
-
-            etw.reconcile(&settings, &data_dir, &vault_dir);
+            // Re-read settings at most every 2 s; the loop itself wakes every 500 ms
+            // only to flush debounced folder events.
+            let refresh = cached_settings
+                .as_ref()
+                .map(|(at, _)| at.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true);
+            if refresh {
+                let loaded = SettingsStore::new(&data_dir)
+                    .and_then(|s| s.load())
+                    .unwrap_or_default();
+                cached_settings = Some((Instant::now(), loaded));
+                let settings = &cached_settings.as_ref().unwrap().1;
+                etw.reconcile(settings, &data_dir, &vault_dir);
+            }
+            let settings = &cached_settings.as_ref().unwrap().1;
 
             if settings.watch_mode_enabled && !settings.watch_paused {
                 let desired: Vec<PathBuf> = if settings.watch_folders.is_empty() {

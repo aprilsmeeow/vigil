@@ -2802,3 +2802,10 @@ input[type="checkbox"]:focus-visible {
 .view-title .help-link { margin-left: 4px; }
 .legend-help-row { display: flex; align-items: center; gap: 4px; }
 .admin-mode-title .help-link { margin-left: 2px; }
+
+/* Pause decorative animation while the window is hidden or minimized. */
+html.vigil-hidden *,
+html.vigil-hidden *::before,
+html.vigil-hidden *::after {
+  animation-play-state: paused !important;
+}

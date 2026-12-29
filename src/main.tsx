@@ -8,3 +8,9 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
     <App />
   </React.StrictMode>
 );
+
+const syncHidden = () => {
+  document.documentElement.classList.toggle("vigil-hidden", document.hidden);
+};
+document.addEventListener("visibilitychange", syncHidden);
+syncHidden();

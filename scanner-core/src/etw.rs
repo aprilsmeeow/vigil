@@ -49,6 +49,8 @@ pub const ETW_BATCH_MAX: usize = 64;
 
 /// Maximum wait time before flushing a partial batch.
 pub const ETW_BATCH_FLUSH_MS: u64 = 500;
+/// How long the ETW processor reuses loaded settings and the allowlist.
+pub const ETW_CONFIG_CACHE_MS: u64 = 3000;
 
 /// Maximum cached FileObject -> path entries to keep memory bounded.
 pub const MAX_FILE_OBJECTS: usize = 16_384;
@@ -61,7 +63,52 @@ pub const GUID_WIN32K: u128 = 0x8c416c79_d49b_4f01_a467_e56d3aa8234c;
 
 /// Provider keyword masks (kept narrow to minimize kernel-to-user event volume).
 pub const KW_KERNEL_PROCESS: u64 = 0x10 | 0x40; // WINEVENT_KEYWORD_PROCESS | IMAGE
-pub const KW_KERNEL_FILE: u64 = 0x10 | 0x20 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000;
+/// Kernel-File keywords for create/open (name), create, delete, rename and new file, plus close.
+/// Read/write (FILEIO 0x20, READ 0x100, WRITE 0x200) are added only when a feature needs them.
+pub const KW_KERNEL_FILE: u64 = 0x10 | 0x80 | 0x400 | 0x800 | 0x1000;
+pub const KW_KERNEL_FILE_READ_WRITE: u64 = 0x20 | 0x100 | 0x200;
+
+/// Which optional high-volume providers/keywords the session turns on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EtwProfile {
+    /// File read/write events: needed by Behavior monitoring and Guard Everything.
+    pub file_read_write: bool,
+    /// Network and Win32k events: only Guard Everything uses them.
+    pub network_and_hooks: bool,
+}
+
+impl EtwProfile {
+    pub fn from_settings(s: &AppSettings) -> Self {
+        Self {
+            file_read_write: s.watch_behavior_monitoring_enabled || s.sentry_guard_enabled,
+            network_and_hooks: s.sentry_guard_enabled,
+        }
+    }
+
+    pub fn file_keywords(&self) -> u64 {
+        if self.file_read_write { KW_KERNEL_FILE | KW_KERNEL_FILE_READ_WRITE } else { KW_KERNEL_FILE }
+    }
+}
+
+/// Kernel-File event IDs the session asks Windows to deliver (provider-side event ID filter).
+pub fn kernel_file_event_ids(profile: EtwProfile) -> Vec<u16> {
+    let mut ids = vec![10, 11, 12, 14, 19, 26, 27, 30];
+    if profile.file_read_write {
+        ids.push(15);
+        ids.push(16);
+    }
+    ids
+}
+
+/// Kernel-Process: start (1), stop (2), image load (5).
+pub const KERNEL_PROCESS_EVENT_IDS: [u16; 3] = [1, 2, 5];
+/// Kernel-Network: TCP/UDP connect, accept and listen. Send events are not used.
+pub const KERNEL_NETWORK_EVENT_IDS: [u16; 4] = [12, 15, 28, 31];
+
+/// Cheap callback-side check mirroring the provider-side filters.
+pub fn kernel_file_event_wanted(eid: u16, profile: EtwProfile) -> bool {
+    matches!(eid, 10 | 11 | 12 | 14 | 19 | 26 | 27 | 30) || (profile.file_read_write && matches!(eid, 15 | 16))
+}
 pub const KW_KERNEL_NETWORK: u64 = 0x10 | 0x20; // TCPIP | UDPIP
 pub const KW_WIN32K_INPUT: u64 = 0x2000;
 
@@ -150,6 +197,32 @@ pub enum RawEtwEvent {
         detail: String,
     },
 }
+
+impl RawEtwEvent {
+    /// Fills an empty timestamp (live callbacks leave it empty to avoid a clock read and
+    /// string allocation per event; the processor stamps the batch once).
+    pub fn stamp_if_empty(&mut self, ts: &str) {
+        let slot = match self {
+            RawEtwEvent::ProcessStart { timestamp, .. }
+            | RawEtwEvent::ProcessStop { timestamp, .. }
+            | RawEtwEvent::ImageLoad { timestamp, .. }
+            | RawEtwEvent::FileCreate { timestamp, .. }
+            | RawEtwEvent::FileRead { timestamp, .. }
+            | RawEtwEvent::FileWrite { timestamp, .. }
+            | RawEtwEvent::FileRename { timestamp, .. }
+            | RawEtwEvent::FileDelete { timestamp, .. }
+            | RawEtwEvent::NetworkConnect { timestamp, .. }
+            | RawEtwEvent::NetworkAcceptOrListen { timestamp, .. }
+            | RawEtwEvent::NetworkSend { timestamp, .. }
+            | RawEtwEvent::KeyboardHook { timestamp, .. } => timestamp,
+            RawEtwEvent::FileClose { .. } => return,
+        };
+        if slot.is_empty() {
+            slot.push_str(ts);
+        }
+    }
+}
+
 
 // ---------------------------------------------------------------------------
 // FileObject -> Path Resolution Table (with NT device path translation)
@@ -523,20 +596,38 @@ pub fn should_keep_file_event(
     if is_write_op && is_executable_type(target_path) {
         return true;
     }
-    let t_norm = norm(target_path);
+    let index = SentryPathIndex::build(allowlist, watched_folders);
+    should_keep_after_sensitive(target_path, is_write_op, &index)
+}
+
+fn should_keep_file_event_indexed(
+    target_path: &str,
+    is_write_op: bool,
+    source_is_watched_safe_file: bool,
+    index: &SentryPathIndex,
+) -> bool {
+    if target_path.trim().is_empty() {
+        return false;
+    }
+    if source_is_watched_safe_file {
+        return true;
+    }
+    if classify_private_data_path(target_path).is_some()
+        || classify_sensitive_path(target_path).is_some()
+    {
+        return true;
+    }
+    if is_write_op && is_executable_type(target_path) {
+        return true;
+    }
+    should_keep_after_sensitive(target_path, is_write_op, index)
+}
+
+fn should_keep_after_sensitive(target_path: &str, is_write_op: bool, index: &SentryPathIndex) -> bool {
     if is_write_op {
-        for folder in watched_folders {
-            let f_norm = norm(folder);
-            if !f_norm.is_empty() && t_norm.starts_with(&f_norm) {
-                return true;
-            }
-        }
-        for e in allowlist {
-            if let Some(ref p) = e.path {
-                if norm(p) == t_norm {
-                    return true;
-                }
-            }
+        let t_norm = norm(target_path);
+        if index.in_watched_folder(&t_norm) || index.is_watched_target(&t_norm) {
+            return true;
         }
     }
     false
@@ -584,6 +675,54 @@ fn push_guard_proc(list: &mut Vec<GuardProcessInfo>, proc_info: &CachedProcess) 
     }
 }
 
+
+/// Pre-normalized watched paths, built once per config reload instead of per event.
+#[derive(Debug, Clone, Default)]
+pub struct SentryPathIndex {
+    /// normalized allowlist image path -> index into the allowlist slice
+    watched: HashMap<String, usize>,
+    folders: Vec<String>,
+}
+
+impl SentryPathIndex {
+    pub fn build(allowlist: &[AllowlistEntry], watched_folders: &[String]) -> Self {
+        let mut watched = HashMap::new();
+        for (i, e) in allowlist.iter().enumerate() {
+            if let Some(p) = e.path.as_deref() {
+                let n = norm(p);
+                if !n.is_empty() {
+                    watched.entry(n).or_insert(i);
+                }
+            }
+        }
+        let folders = watched_folders
+            .iter()
+            .map(|f| norm(f))
+            .filter(|f| !f.is_empty())
+            .collect();
+        Self { watched, folders }
+    }
+
+    pub fn watched_entry<'a>(&self, image_path: &str, allowlist: &'a [AllowlistEntry]) -> Option<&'a AllowlistEntry> {
+        if self.watched.is_empty() {
+            return None;
+        }
+        let img = norm(image_path);
+        if img.is_empty() {
+            return None;
+        }
+        self.watched.get(&img).and_then(|&i| allowlist.get(i))
+    }
+
+    fn is_watched_target(&self, t_norm: &str) -> bool {
+        self.watched.contains_key(t_norm)
+    }
+
+    fn in_watched_folder(&self, t_norm: &str) -> bool {
+        self.folders.iter().any(|f| t_norm.starts_with(f.as_str()))
+    }
+}
+
 /// Pure function that maps a batch of raw ETW events into Vigil's Behavior, Guard, and Lineage
 /// structs while maintaining `FileObjectTable` and `PidProcessCache`.
 pub fn map_raw_event_batch(
@@ -592,6 +731,19 @@ pub fn map_raw_event_batch(
     pid_cache: &mut PidProcessCache,
     allowlist: &[AllowlistEntry],
     settings: &AppSettings,
+) -> MappedEtwBatch {
+    let index = SentryPathIndex::build(allowlist, &settings.watch_folders);
+    map_raw_event_batch_indexed(raw_events, file_table, pid_cache, allowlist, settings, &index)
+}
+
+/// Same as [`map_raw_event_batch`] with a prebuilt watched-path index.
+pub fn map_raw_event_batch_indexed(
+    raw_events: &[RawEtwEvent],
+    file_table: &mut FileObjectTable,
+    pid_cache: &mut PidProcessCache,
+    allowlist: &[AllowlistEntry],
+    settings: &AppSettings,
+    index: &SentryPathIndex,
 ) -> MappedEtwBatch {
     let mut out = MappedEtwBatch {
         raw_count: raw_events.len() as u64,
@@ -633,7 +785,7 @@ pub fn map_raw_event_batch(
                     };
 
                     // Keep lineage spawn if parent is watched or in a risky location
-                    let watched_parent = find_watched_allowlist_entry(&par.image_path, allowlist);
+                    let watched_parent = index.watched_entry(&par.image_path, allowlist);
                     if watched_parent.is_some()
                         || is_risky_location(&par.image_path)
                         || is_risky_location(&child.image_path)
@@ -652,7 +804,7 @@ pub fn map_raw_event_batch(
                 }
 
                 // Guard Everything: check newly started process (remote tool / keylogger heuristics)
-                if guard_on && (is_risky_location(&child.image_path) || find_watched_allowlist_entry(&child.image_path, allowlist).is_none()) {
+                if guard_on && (is_risky_location(&child.image_path) || index.watched_entry(&child.image_path, allowlist).is_none()) {
                     if let Some(enriched) = pid_cache.get_enriched(child.pid) {
                         if !enriched.is_microsoft_signed() || is_risky_location(&enriched.image_path) {
                             push_guard_proc(&mut out.guard_processes, &enriched);
@@ -706,6 +858,7 @@ pub fn map_raw_event_batch(
                         pid_cache,
                         allowlist,
                         settings,
+                        index,
                     );
                 }
             }
@@ -727,6 +880,7 @@ pub fn map_raw_event_batch(
                         pid_cache,
                         allowlist,
                         settings,
+                        index,
                     );
                 }
             }
@@ -748,6 +902,7 @@ pub fn map_raw_event_batch(
                         pid_cache,
                         allowlist,
                         settings,
+                        index,
                     );
                 }
             }
@@ -769,6 +924,7 @@ pub fn map_raw_event_batch(
                         pid_cache,
                         allowlist,
                         settings,
+                        index,
                     );
                 }
             }
@@ -792,6 +948,7 @@ pub fn map_raw_event_batch(
                         pid_cache,
                         allowlist,
                         settings,
+                        index,
                     );
                 }
             }
@@ -808,7 +965,7 @@ pub fn map_raw_event_batch(
                     continue;
                 }
                 if let Some(enriched) = pid_cache.get_enriched(*pid) {
-                    let is_watched = find_watched_allowlist_entry(&enriched.image_path, allowlist).is_some();
+                    let is_watched = index.watched_entry(&enriched.image_path, allowlist).is_some();
                     if should_keep_network_event(&enriched, is_watched) {
                         push_guard_proc(&mut out.guard_processes, &enriched);
                         out.guard_events.push(GuardEvent {
@@ -844,7 +1001,7 @@ pub fn map_raw_event_batch(
                     continue;
                 }
                 if let Some(enriched) = pid_cache.get_enriched(*pid) {
-                    let is_watched = find_watched_allowlist_entry(&enriched.image_path, allowlist).is_some();
+                    let is_watched = index.watched_entry(&enriched.image_path, allowlist).is_some();
                     if should_keep_network_event(&enriched, is_watched) {
                         push_guard_proc(&mut out.guard_processes, &enriched);
                         out.guard_events.push(GuardEvent {
@@ -879,7 +1036,7 @@ pub fn map_raw_event_batch(
                     continue;
                 }
                 if let Some(enriched) = pid_cache.get_enriched(*pid) {
-                    let is_watched = find_watched_allowlist_entry(&enriched.image_path, allowlist).is_some();
+                    let is_watched = index.watched_entry(&enriched.image_path, allowlist).is_some();
                     if should_keep_network_event(&enriched, is_watched) {
                         push_guard_proc(&mut out.guard_processes, &enriched);
                         out.guard_events.push(GuardEvent {
@@ -948,17 +1105,18 @@ fn handle_file_op(
     pid_cache: &mut PidProcessCache,
     allowlist: &[AllowlistEntry],
     settings: &AppSettings,
+    index: &SentryPathIndex,
 ) {
     let Some(proc_snap) = pid_cache.get(pid).cloned() else {
         return;
     };
-    let watched_entry = find_watched_allowlist_entry(&proc_snap.image_path, allowlist);
-    if !should_keep_file_event(
+    let _ = allowlist;
+    let watched_entry = index.watched_entry(&proc_snap.image_path, allowlist);
+    if !should_keep_file_event_indexed(
         target_path,
         is_write_op,
         watched_entry.is_some(),
-        &settings.watch_folders,
-        allowlist,
+        index,
     ) {
         return;
     }
@@ -1391,6 +1549,8 @@ pub struct EtwConsumerController {
     sm: Arc<Mutex<EtwSessionStateMachine>>,
     active: Mutex<Option<ActiveSessionHandle>>,
     on_toast: Mutex<Option<ToastCallback>>,
+    /// Profile the running session was started with.
+    session_profile: Mutex<Option<EtwProfile>>,
 }
 
 impl Default for EtwConsumerController {
@@ -1405,6 +1565,7 @@ impl EtwConsumerController {
             sm: Arc::new(Mutex::new(EtwSessionStateMachine::new())),
             active: Mutex::new(None),
             on_toast: Mutex::new(None),
+            session_profile: Mutex::new(None),
         }
     }
 
@@ -1423,13 +1584,23 @@ impl EtwConsumerController {
     /// Safe to call repeatedly from the background loop or on settings changes.
     pub fn reconcile(&self, settings: &AppSettings, data_dir: &Path, vault_dir: &Path) {
         let elevated = is_process_elevated();
+        let wanted = EtwProfile::from_settings(settings);
         let action = {
             let mut sm = self.sm.lock().unwrap();
             sm.reconcile(settings, elevated)
         };
 
         match action {
-            EtwLifecycleAction::None => {}
+            EtwLifecycleAction::None => {
+                // Behavior monitoring / Guard Everything changed: restart with the matching providers.
+                let current = *self.session_profile.lock().unwrap_or_else(|p| p.into_inner());
+                if matches!(EtwSessionStateMachine::desired_state(settings, elevated), EtwDesiredState::Running)
+                    && current.is_some_and(|c| c != wanted)
+                {
+                    self.stop_live_session();
+                    self.start_live_session(data_dir.to_path_buf(), vault_dir.to_path_buf(), wanted);
+                }
+            }
             EtwLifecycleAction::CleanupOrphanOnly => {
                 self.stop_orphan_session();
             }
@@ -1439,7 +1610,7 @@ impl EtwConsumerController {
                 if cleanup_orphan_first {
                     self.stop_orphan_session();
                 }
-                self.start_live_session(data_dir.to_path_buf(), vault_dir.to_path_buf());
+                self.start_live_session(data_dir.to_path_buf(), vault_dir.to_path_buf(), wanted);
             }
             EtwLifecycleAction::StopSession => {
                 self.stop_live_session();
@@ -1484,7 +1655,7 @@ impl EtwConsumerController {
     }
 
     #[cfg(not(windows))]
-    fn start_live_session(&self, _data_dir: PathBuf, _vault_dir: PathBuf) {
+    fn start_live_session(&self, _data_dir: PathBuf, _vault_dir: PathBuf, _profile: EtwProfile) {
         if let Ok(mut sm) = self.sm.lock() {
             sm.running = false;
             sm.state = "unsupported_os".to_string();
@@ -1495,9 +1666,10 @@ impl EtwConsumerController {
     }
 
     #[cfg(windows)]
-    fn start_live_session(&self, data_dir: PathBuf, vault_dir: PathBuf) {
+    fn start_live_session(&self, data_dir: PathBuf, vault_dir: PathBuf, profile: EtwProfile) {
+        *self.session_profile.lock().unwrap_or_else(|p| p.into_inner()) = Some(profile);
         use ferrisetw::parser::Parser;
-        use ferrisetw::provider::Provider;
+        use ferrisetw::provider::{EventFilter, Provider};
         use ferrisetw::schema_locator::SchemaLocator;
         use ferrisetw::trace::UserTrace;
         use ferrisetw::{EventRecord, GUID};
@@ -1527,16 +1699,17 @@ impl EtwConsumerController {
         let proc_provider = Provider::by_guid(GUID::from_u128(GUID_KERNEL_PROCESS))
             .any(KW_KERNEL_PROCESS)
             .level(4)
+            .add_filter(EventFilter::ByEventIds(KERNEL_PROCESS_EVENT_IDS.to_vec()))
             .add_callback(move |record: &EventRecord, schema_locator: &SchemaLocator| {
                 let eid = record.event_id();
-                if eid != 1 && eid != 2 && eid != 5 {
+                if !KERNEL_PROCESS_EVENT_IDS.contains(&eid) {
                     return;
                 }
                 let Ok(schema) = schema_locator.event_schema(record) else {
                     return;
                 };
                 let parser = Parser::create(record, &schema);
-                let ts = Utc::now().to_rfc3339();
+                let ts = String::new();
                 match eid {
                     1 => {
                         let child_pid: u32 = parser
@@ -1594,11 +1767,12 @@ impl EtwConsumerController {
         let tx_file = tx.clone();
         let sm_file = Arc::clone(&sm_for_cb);
         let file_provider = Provider::by_guid(GUID::from_u128(GUID_KERNEL_FILE))
-            .any(KW_KERNEL_FILE)
+            .any(profile.file_keywords())
             .level(4)
+            .add_filter(EventFilter::ByEventIds(kernel_file_event_ids(profile)))
             .add_callback(move |record: &EventRecord, schema_locator: &SchemaLocator| {
                 let eid = record.event_id();
-                if !matches!(eid, 10 | 11 | 12 | 14 | 15 | 16 | 19 | 26 | 27 | 30) {
+                if !kernel_file_event_wanted(eid, profile) {
                     return;
                 }
                 let Ok(schema) = schema_locator.event_schema(record) else {
@@ -1606,7 +1780,7 @@ impl EtwConsumerController {
                 };
                 let parser = Parser::create(record, &schema);
                 let pid = record.process_id();
-                let ts = Utc::now().to_rfc3339();
+                let ts = String::new();
                 let file_object: u64 = parser
                     .try_parse::<u64>("FileObject")
                     .or_else(|_| parser.try_parse::<u64>("FileKey"))
@@ -1662,11 +1836,12 @@ impl EtwConsumerController {
         let tx_net = tx.clone();
         let sm_net = Arc::clone(&sm_for_cb);
         let net_provider = Provider::by_guid(GUID::from_u128(GUID_KERNEL_NETWORK))
+            .add_filter(EventFilter::ByEventIds(KERNEL_NETWORK_EVENT_IDS.to_vec()))
             .any(KW_KERNEL_NETWORK)
             .level(4)
             .add_callback(move |record: &EventRecord, schema_locator: &SchemaLocator| {
                 let eid = record.event_id();
-                if !matches!(eid, 10 | 12 | 15 | 26 | 28 | 31 | 42 | 58) {
+                if !KERNEL_NETWORK_EVENT_IDS.contains(&eid) {
                     return;
                 }
                 let Ok(schema) = schema_locator.event_schema(record) else {
@@ -1676,7 +1851,7 @@ impl EtwConsumerController {
                 let pid: u32 = parser
                     .try_parse("PID")
                     .unwrap_or_else(|_| record.process_id());
-                let ts = Utc::now().to_rfc3339();
+                let ts = String::new();
                 let daddr: Option<String> = parser
                     .try_parse::<IpAddr>("daddr")
                     .map(|ip| ip.to_string())
@@ -1729,7 +1904,7 @@ impl EtwConsumerController {
                         &tx_w32,
                         &sm_w32,
                         RawEtwEvent::KeyboardHook {
-                            timestamp: Utc::now().to_rfc3339(),
+                            timestamp: String::new(),
                             pid: record.process_id(),
                             detail: format!("Win32k event {} ({})", record.event_id(), name),
                         },
@@ -1738,13 +1913,19 @@ impl EtwConsumerController {
             })
             .build();
 
-        let builder = UserTrace::new()
+        let mut builder = UserTrace::new()
             .named(SESSION_NAME.to_string())
             .stop_if_exist(true)
             .isolate_callback_panics()
             .enable(proc_provider)
-            .enable(file_provider)
-            .enable(net_provider);
+            .enable(file_provider);
+        // Network events are only used by Guard Everything. Win32k is not enabled: its
+        // keyboard-hook events were never delivered to this session.
+        if profile.network_and_hooks {
+            builder = builder.enable(net_provider);
+        } else {
+            drop(net_provider);
+        }
 
         let started = builder.start_and_process();
         let mut trace = match started {
@@ -1771,6 +1952,7 @@ impl EtwConsumerController {
                 let mut pid_cache = PidProcessCache::with_system_snapshot();
                 let mut rate_limiter = ToastRateLimiter::default_quiet();
                 let mut batch: Vec<RawEtwEvent> = Vec::with_capacity(ETW_BATCH_MAX);
+                let mut cached: Option<(Instant, AppSettings, Vec<AllowlistEntry>, SentryPathIndex)> = None;
                 let flush_interval = Duration::from_millis(ETW_BATCH_FLUSH_MS);
                 let mut last_flush = Instant::now();
 
@@ -1786,19 +1968,34 @@ impl EtwConsumerController {
                     {
                         let now = Instant::now();
                         let now_rfc = Utc::now().to_rfc3339();
-                        let settings = crate::settings::SettingsStore::new(&data_dir)
-                            .and_then(|s| s.load())
-                            .unwrap_or_default();
-                        let allowlist = AllowlistStore::new(&data_dir)
-                            .and_then(|s| s.list())
-                            .unwrap_or_default();
+                        // Settings and the allowlist are re-read at most every few seconds
+                        // instead of on every batch (each load reads and parses files).
+                        let stale = cached
+                            .as_ref()
+                            .map(|(at, _, _, _)| at.elapsed() >= Duration::from_millis(ETW_CONFIG_CACHE_MS))
+                            .unwrap_or(true);
+                        if stale {
+                            let settings = crate::settings::SettingsStore::new(&data_dir)
+                                .and_then(|s| s.load())
+                                .unwrap_or_default();
+                            let allowlist = AllowlistStore::new(&data_dir)
+                                .and_then(|s| s.list())
+                                .unwrap_or_default();
+                            let index = SentryPathIndex::build(&allowlist, &settings.watch_folders);
+                            cached = Some((Instant::now(), settings, allowlist, index));
+                        }
+                        let (_, settings, allowlist, index) = cached.as_ref().expect("config loaded");
+                        for ev in batch.iter_mut() {
+                            ev.stamp_if_empty(&now_rfc);
+                        }
 
-                        let mapped = map_raw_event_batch(
+                        let mapped = map_raw_event_batch_indexed(
                             &batch,
                             &mut file_table,
                             &mut pid_cache,
-                            &allowlist,
-                            &settings,
+                            allowlist,
+                            settings,
+                            index,
                         );
                         if let Ok(mut sm) = sm_for_proc.lock() {
                             sm.record_events(mapped.raw_count, now, &now_rfc);
@@ -2184,4 +2381,111 @@ mod tests {
         // After window expires, allowed again
         assert!(lim.allow("procA:priv", t0 + Duration::from_secs(65)));
     }
+
+    #[test]
+    fn default_sentry_profile_drops_read_write_and_network_events() {
+        let mut settings = AppSettings::default();
+        settings.watch_behavior_monitoring_enabled = false;
+        settings.sentry_guard_enabled = false;
+        let p = EtwProfile::from_settings(&settings);
+        assert!(!p.file_read_write);
+        assert!(!p.network_and_hooks);
+        assert_eq!(p.file_keywords() & KW_KERNEL_FILE_READ_WRITE, 0);
+        assert_eq!(p.file_keywords() & KW_KERNEL_FILE, KW_KERNEL_FILE);
+        let ids = kernel_file_event_ids(p);
+        for id in [10, 11, 12, 14, 19, 26, 27, 30] {
+            assert!(ids.contains(&id), "missing file event {id}");
+            assert!(kernel_file_event_wanted(id, p));
+        }
+        assert!(!ids.contains(&15) && !ids.contains(&16));
+        assert!(!kernel_file_event_wanted(15, p));
+        assert!(!kernel_file_event_wanted(16, p));
+        assert!(!kernel_file_event_wanted(13, p));
+        assert!(!kernel_file_event_wanted(24, p));
+        assert_eq!(KERNEL_PROCESS_EVENT_IDS, [1, 2, 5]);
+        assert!(!KERNEL_NETWORK_EVENT_IDS.contains(&10));
+        assert!(!KERNEL_NETWORK_EVENT_IDS.contains(&26));
+    }
+
+    #[test]
+    fn behavior_or_guard_restores_read_write_and_guard_restores_network() {
+        let mut settings = AppSettings::default();
+        settings.watch_behavior_monitoring_enabled = true;
+        settings.sentry_guard_enabled = false;
+        let p = EtwProfile::from_settings(&settings);
+        assert!(p.file_read_write);
+        assert!(!p.network_and_hooks);
+        assert!(kernel_file_event_wanted(15, p) && kernel_file_event_wanted(16, p));
+        assert_ne!(p.file_keywords() & KW_KERNEL_FILE_READ_WRITE, 0);
+
+        settings.watch_behavior_monitoring_enabled = false;
+        settings.sentry_guard_enabled = true;
+        let g = EtwProfile::from_settings(&settings);
+        assert!(g.file_read_write && g.network_and_hooks);
+        assert!(kernel_file_event_ids(g).contains(&15));
+    }
+
+    fn sample_allowlist_entry() -> AllowlistEntry {
+        AllowlistEntry {
+            id: "a".into(),
+            sha256: "x".into(),
+            path: Some("C:/Users/April/Downloads/Loader.exe".into()),
+            file_name: "Loader.exe".into(),
+            reason: "safe".into(),
+            added_at: String::new(),
+            baseline: None,
+            last_checked_at: None,
+            changed_since_baseline: false,
+            last_diffs: vec![],
+            timeline: vec![],
+            behavior_profile: None,
+            watched: true,
+            match_any_path: false,
+        }
+    }
+
+    #[test]
+    fn path_index_matches_previous_watched_lookup() {
+        let allowlist = vec![sample_allowlist_entry()];
+        let folders = vec!["C:/Users/April/Downloads".into()];
+        let index = SentryPathIndex::build(&allowlist, &folders);
+        let img = r"c:\users\april\downloads\loader.exe";
+        assert_eq!(
+            index.watched_entry(img, &allowlist).map(|e| e.id.as_str()),
+            find_watched_allowlist_entry(img, &allowlist).map(|e| e.id.as_str())
+        );
+        assert!(index.watched_entry(img, &allowlist).is_some());
+        assert!(index.watched_entry(r"C:\Windows\notepad.exe", &allowlist).is_none());
+        for (path, write) in [
+            (r"C:\Users\April\Downloads\notes.txt", true),
+            (r"C:\Users\April\Downloads\notes.txt", false),
+            (r"C:\Users\April\Documents\notes.txt", true),
+            (r"C:\Users\April\Downloads\Loader.exe", true),
+        ] {
+            assert_eq!(
+                should_keep_file_event(path, write, false, &folders, &allowlist),
+                should_keep_file_event_indexed(path, write, false, &index),
+                "{path} write={write}"
+            );
+        }
+        assert!(should_keep_file_event_indexed(r"C:\Users\April\Downloads\notes.txt", true, false, &index));
+    }
+
+    #[test]
+    fn empty_timestamp_is_filled_once_per_batch() {
+        let mut ev = RawEtwEvent::FileCreate {
+            timestamp: String::new(),
+            pid: 1,
+            file_object: 2,
+            file_name: r"C:\a.txt".into(),
+            is_new_file: true,
+        };
+        ev.stamp_if_empty("2026-12-29T00:00:00Z");
+        ev.stamp_if_empty("later");
+        match ev {
+            RawEtwEvent::FileCreate { timestamp, .. } => assert_eq!(timestamp, "2026-12-29T00:00:00Z"),
+            _ => panic!("variant"),
+        }
+    }
+
 }
