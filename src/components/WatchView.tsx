@@ -48,9 +48,11 @@ import type {
   WatchStatus,
 } from "../types";
 import { Collapse } from "../motion";
+import { HelpLink, type HelpSectionId } from "./HelpView";
 import { sentryController, useSentry } from "../sentry";
 
 interface WatchViewProps {
+  onOpenHelp?: (section: HelpSectionId) => void;
   onChanged?: () => void;
   onWatchToast?: (toast: ToastRecord) => void;
 }
@@ -120,7 +122,7 @@ function SectionHead({
   );
 }
 
-export function WatchView({ onChanged, onWatchToast }: WatchViewProps) {
+export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProps) {
   // Paint instantly from the last known values on revisit, then revalidate.
   const [settings, setSettings] = useState<AppSettings>(() => peekCached<AppSettings>("get_settings") ?? DEFAULT_SETTINGS);
   const [watchStatus, setWatchStatus] = useState<WatchStatus | null>(() => peekCached<WatchStatus>("get_watch_status") ?? null);
@@ -220,7 +222,7 @@ export function WatchView({ onChanged, onWatchToast }: WatchViewProps) {
     <div className="view-stack watch-view">
       <div className="view-header">
         <div>
-          <h1 className="view-title">Sentry</h1>
+          <h1 className="view-title">Sentry <HelpLink section="sentry" onOpenHelp={onOpenHelp} label="Help: Sentry" /></h1>
           <p className="view-subtitle">
             Optional, quiet background monitoring of safe files and Downloads. No kernel driver, no Windows service, no network interception.
           </p>

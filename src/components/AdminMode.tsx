@@ -3,6 +3,7 @@ import { Shield, ShieldAlert, X } from "lucide-react";
 import { dismissAdminRefresh, getAdminMode, peekCached, setAdminMode } from "../api";
 import { usePresence } from "../motion";
 import type { AdminModeStatus } from "../types";
+import { HelpLink, type HelpSectionId } from "./HelpView";
 
 const LABEL = {
   off: { text: "Off", cls: "badge badge-quarantined" },
@@ -27,7 +28,7 @@ function useAdminToggle(onDone: () => void) {
   return { busy, error, apply };
 }
 
-export function AdminModeSetting() {
+export function AdminModeSetting({ onOpenHelp }: { onOpenHelp?: (section: HelpSectionId) => void }) {
   const [status, setStatus] = useState<AdminModeStatus | null>(() => peekCached<AdminModeStatus>("get_admin_mode") ?? null);
   const load = () => void getAdminMode().then(setStatus).catch(() => {});
   useEffect(load, []);
@@ -43,6 +44,7 @@ export function AdminModeSetting() {
           <div className="admin-mode-title">
             Always run as admin (no prompt)
             <span key={status.state} className={label.cls + " pop-in"}>{label.text}</span>
+            <HelpLink section="admin" onOpenHelp={onOpenHelp} label="Help: admin mode" />
           </div>
           <p>
             Opens Vigil with admin rights without asking each time. Keeps a protected copy in Program Files so other

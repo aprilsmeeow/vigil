@@ -10,6 +10,7 @@ import {
   CalendarClock,
   FileBarChart2,
   Settings,
+  HelpCircle,
 } from "lucide-react";
 import {
   markSafe,
@@ -72,8 +73,9 @@ import { ToastHost } from "./components/ToastHost";
 import { WatchView } from "./components/WatchView";
 import { TamperBanner } from "./components/TamperBanner";
 import { OfflineScanCard } from "./components/OfflineScanCard";
+import { HelpView, type HelpSectionId } from "./components/HelpView";
 
-type NavView = "dashboard" | "threats" | "watch" | "classification" | "scheduling" | "reports";
+type NavView = "dashboard" | "threats" | "watch" | "classification" | "scheduling" | "reports" | "help";
 
 const VIEW_TITLES: Record<NavView, string> = {
   dashboard: "Dashboard",
@@ -82,6 +84,7 @@ const VIEW_TITLES: Record<NavView, string> = {
   classification: "Classification",
   scheduling: "Scheduling",
   reports: "Reports",
+  help: "Help",
 };
 
 export function App() {
@@ -114,6 +117,14 @@ export function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [drawerDetection, setDrawerDetection] = useState<Detection | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [helpTarget, setHelpTarget] = useState<HelpSectionId | null>(null);
+  const [helpNonce, setHelpNonce] = useState(0);
+  const openHelp = (section: HelpSectionId | null = null) => {
+    setSettingsOpen(false);
+    setHelpTarget(section);
+    setHelpNonce((n) => n + 1);
+    setView("help");
+  };
   const [pendingRebootItems, setPendingRebootItems] = useState<PendingRebootEntry[]>([]);
   const [startupIntegrity, setStartupIntegrity] = useState<StartupIntegrityStatus | null>(null);
   const [rootkitAssessment, setRootkitAssessment] = useState<RootkitAssessment | null>(null);
@@ -576,6 +587,13 @@ export function App() {
         </nav>
 
         <div className="sidebar-footer">
+          <button
+            className={view === "help" ? "nav-item settings-btn help-btn active" : "nav-item settings-btn help-btn"}
+            onClick={() => openHelp(null)}
+          >
+            <HelpCircle size={17} />
+            <span>Help</span>
+          </button>
           <button className="nav-item settings-btn" onClick={() => setSettingsOpen(true)}>
             <Settings size={17} />
             <span>Settings</span>
@@ -665,11 +683,13 @@ export function App() {
             onScheduleRebootQuarantine={handleScheduleRebootQuarantine}
             onCancelPendingReboot={handleCancelPendingReboot}
             onDeleted={refreshPersistence}
+            onOpenHelp={openHelp}
           />
         )}
 
         {view === "watch" && (
           <WatchView
+            onOpenHelp={openHelp}
             onChanged={() => void refreshPersistence()}
             onWatchToast={(t) => setActiveToast(t)}
           />
@@ -696,6 +716,8 @@ export function App() {
         {view === "reports" && (
           <ReportsView history={history} onInspectScan={handleSelectScan} />
         )}
+
+        {view === "help" && <HelpView target={helpTarget} targetNonce={helpNonce} />}
         </>
         )}
         </div>
@@ -711,6 +733,7 @@ export function App() {
         onClose={() => setSettingsOpen(false)}
         onChanged={() => void refreshPersistence()}
         onOpenWatch={() => setView("watch")}
+        onOpenHelp={openHelp}
       />
 
       <ToastHost

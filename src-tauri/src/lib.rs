@@ -860,6 +860,11 @@ async fn install_update(app: AppHandle) -> Result<(), scanner_core::updater::Upd
 }
 
 #[tauri::command]
+async fn open_issues_page(app: AppHandle) -> Result<(), String> {
+    run_blocking(app, false, move |_, _| scanner_core::updater::open_issues_page()).await
+}
+
+#[tauri::command]
 async fn open_release_page(app: AppHandle, url: String) -> Result<(), String> {
     run_blocking(app, false, move |_, _| scanner_core::updater::open_release_page(&url)).await
 }
@@ -1270,6 +1275,7 @@ pub fn run() {
             discard_update,
             install_update,
             open_release_page,
+            open_issues_page,
             get_detection_history,
             get_running_processes_for_file,
             stop_and_quarantine,

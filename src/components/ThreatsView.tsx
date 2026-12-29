@@ -29,6 +29,7 @@ import type {
 } from "../types";
 import { getRunningProcessesForFile } from "../api";
 import { FamilyTree } from "./FamilyTree";
+import { HelpLink, type HelpSectionId } from "./HelpView";
 import { ActionLegend, DeleteButton, DeleteDialog, useDeleteProtection, type DeleteTarget } from "./PermanentDelete";
 import { DetectionHistoryCard } from "./DetectionHistoryCard";
 import { AllowWatchIcon, HarmCategoryIcon, VerdictIcon } from "./VigilIcons";
@@ -49,6 +50,7 @@ interface ThreatsViewProps {
   onScheduleRebootQuarantine: (detection: Detection) => Promise<PendingRebootEntry>;
   onCancelPendingReboot: (id: string) => Promise<void>;
   onDeleted: () => Promise<void>;
+  onOpenHelp?: (section: HelpSectionId) => void;
 }
 
 
@@ -120,6 +122,7 @@ export function ThreatsView({
   onScheduleRebootQuarantine,
   onCancelPendingReboot,
   onDeleted,
+  onOpenHelp,
 }: ThreatsViewProps) {
   const [tab, setTab] = useState<"detections" | "quarantine">("detections");
   const [confirmDet, setConfirmDet] = useState<Detection | null>(null);
@@ -299,7 +302,12 @@ export function ThreatsView({
         </div>
       )}
 
-      {tab === "detections" && detections.length > 0 && <ActionLegend />}
+      {tab === "detections" && detections.length > 0 && (
+        <div className="legend-help-row">
+          <ActionLegend />
+          <HelpLink section="buttons" onOpenHelp={onOpenHelp} label="Help: what each button does" />
+        </div>
+      )}
 
       {tab === "detections" ? (
         detections.length === 0 ? (
@@ -339,6 +347,7 @@ export function ThreatsView({
                         <VerdictIcon verdict={verdict} size={13} />
                         <span>{verdictLabel}</span>
                       </span>
+                      <HelpLink section="verdicts" onOpenHelp={onOpenHelp} label="What does this verdict mean?" />
                       <span className={`badge badge-${det.severity}`}>
                         {det.severity.toUpperCase()} · {sr.composite_score}/100
                       </span>

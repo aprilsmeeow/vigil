@@ -2780,3 +2780,24 @@ input[type="checkbox"]:focus-visible {
 .update-progress-row { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
 .update-progress-row .link-btn { margin-left: auto; }
 .progress-fill.update-indeterminate { opacity: 0.6; }
+
+/* Help page */
+.help-btn { margin-bottom: 6px; }
+.help-search { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: rgba(15, 23, 42, 0.55); color: var(--text-secondary); }
+.help-search input { flex: 1; background: transparent; border: none; outline: none; color: var(--text-primary, inherit); font: inherit; font-size: 13px; }
+.help-list { display: flex; flex-direction: column; gap: 8px; }
+.help-section { padding: 0; transition: border-color var(--dur-slow) var(--ease-out), box-shadow var(--dur-slow) var(--ease-out); scroll-margin-top: 12px; }
+.help-section.help-highlight { border-color: var(--cyan); box-shadow: 0 0 0 1px var(--cyan); }
+.help-section-head { display: flex; align-items: center; gap: 8px; width: 100%; padding: 11px 14px; background: none; border: none; color: inherit; font: inherit; font-size: 13px; font-weight: 600; text-align: left; cursor: pointer; }
+.help-section-body { padding: 0 14px 12px 37px; font-size: 12.5px; line-height: 1.5; color: var(--text-secondary); }
+.help-section-body p { margin: 0 0 8px; }
+.help-section-body ul { margin: 0 0 8px; padding-left: 18px; }
+.help-section-body li { margin: 3px 0; }
+.help-section-body strong { color: var(--text-primary, #e2e8f0); font-weight: 600; }
+.help-ext { color: var(--cyan); text-decoration: none; display: inline-flex; align-items: center; gap: 3px; }
+.help-ext:hover { text-decoration: underline; }
+.help-link { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; padding: 0; border: none; border-radius: 50%; background: none; color: var(--text-muted); cursor: pointer; vertical-align: middle; transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out); }
+.help-link:hover, .help-link:focus-visible { color: var(--cyan); background: rgba(148, 163, 184, 0.12); }
+.view-title .help-link { margin-left: 4px; }
+.legend-help-row { display: flex; align-items: center; gap: 4px; }
+.admin-mode-title .help-link { margin-left: 2px; }

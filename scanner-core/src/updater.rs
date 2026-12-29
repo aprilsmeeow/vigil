@@ -865,6 +865,18 @@ pub fn discard() {
     }
 }
 
+/// Opens Vigil's GitHub issues page (for reporting false flags) in the default browser.
+pub fn open_issues_page() -> Result<(), String> {
+    if !cfg!(windows) {
+        return Err("Opening links is only supported on Windows.".into());
+    }
+    hidden_command(explorer_exe())
+        .arg("https://github.com/aprilsmeeow/vigil/issues")
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Opens the release page in the default browser.
 pub fn open_release_page(url: &str) -> Result<(), String> {
     let url = if url.starts_with("https://github.com/aprilsmeeow/vigil/releases") && !url.contains(['"', ' ', '\'']) { url } else { RELEASES_PAGE };

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Skeleton } from "./Skeleton";
 import { AdminModeSetting } from "./AdminMode";
 import { UpdateSetting } from "./UpdateSetting";
+import type { HelpSectionId } from "./HelpView";
 import {
   X,
   KeyRound,
@@ -38,9 +39,10 @@ interface SettingsDrawerProps {
   onClose: () => void;
   onChanged?: () => void;
   onOpenWatch?: () => void;
+  onOpenHelp?: (section: HelpSectionId) => void;
 }
 
-export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: SettingsDrawerProps) {
+export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch, onOpenHelp }: SettingsDrawerProps) {
   const [tab, setTab] = useState<"yara" | "keys">("yara");
   const [settings, setSettings] = useState<AppSettings>({
     virustotal_api_key: "",
@@ -149,7 +151,7 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
           </button>
         </div>
 
-        <AdminModeSetting />
+        <AdminModeSetting onOpenHelp={onOpenHelp} />
         <UpdateSetting />
 
         <div className="subtab-row" style={{ marginBottom: 14, flexWrap: "wrap" }}>
