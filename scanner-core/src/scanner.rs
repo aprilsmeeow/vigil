@@ -323,6 +323,8 @@ pub fn scan_single_file_full(
     }
 
     let signature = verify_authenticode(path, &data);
+    // Store/MSIX package files have no embedded signature; trust them through the package signature.
+    let signature = crate::msix::package_signature(path, &data, &signature).unwrap_or(signature);
     if !hash_matched && !crate::rules::survives_trust(&hit, path, &signature) {
         return (None, false);
     }

@@ -850,6 +850,7 @@ body,
 }
 
 .cat-count {
+  color: var(--text-primary);
   font-size: 24px;
   font-weight: 700;
 }

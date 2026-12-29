@@ -133,6 +133,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
   const [expandedProfile, setExpandedProfile] = useState<Record<string, boolean>>({});
   const [profilePathDraft, setProfilePathDraft] = useState<Record<string, string>>({});
   const [notice, setNotice] = useState<string | null>(null);
+  const [noticeError, setNoticeError] = useState(false);
   const [saving, setSaving] = useState(false);
   const [foldersOpen, setFoldersOpen] = useState(false);
   const [activityOpen, setActivityOpen] = useState(true);
@@ -147,7 +148,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
       setAllowlist(a);
       setWatchStatus(w);
     } catch (e) {
-      setNotice("Failed to load Sentry settings: " + String(e));
+      setNoticeError(false); setNotice("Failed to load Sentry settings: " + String(e));
     } finally {
       setLoading(false);
     }
@@ -159,16 +160,16 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
 
   const handleSaveSettings = async (next: AppSettings, msg = "Settings saved.") => {
     setSaving(true);
-    setNotice(null);
+    setNoticeError(false); setNotice(null);
     try {
       const saved = await saveSettings(next);
       setSettings(saved);
       setWatchStatus(await getWatchStatus());
       await sentryController.refresh();
-      setNotice(msg);
+      setNoticeError(false); setNotice(msg);
       onChanged?.();
     } catch (e) {
-      setNotice("Save failed: " + String(e));
+      setNoticeError(false); setNotice("Save failed: " + String(e));
     } finally {
       setSaving(false);
     }
@@ -179,7 +180,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
     if (!trimmed) return;
     const list = settings.sentry_guard_exclusions ?? [];
     if (list.some((x) => x.toLowerCase() === trimmed.toLowerCase())) {
-      setNotice("Exclusion already added.");
+      setNoticeError(false); setNotice("Exclusion already added.");
       return;
     }
     setNewExclusion("");
@@ -195,7 +196,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
     const trimmed = folder.trim();
     if (!trimmed) return;
     if (watchedFoldersList.includes(trimmed)) {
-      setNotice("Folder already added.");
+      setNoticeError(false); setNotice("Folder already added.");
       return;
     }
     setNewWatchFolder("");
@@ -234,8 +235,8 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
       </div>
 
       {notice && (
-        <div className="info-banner notice-anim" key={notice}>
-          <CheckCircle2 size={15} />
+        <div className={(noticeError ? "error-banner" : "info-banner") + " notice-anim"} key={notice}>
+          {noticeError ? <AlertTriangle size={15} /> : <CheckCircle2 size={15} />}
           <span>{notice}</span>
         </div>
       )}
@@ -313,11 +314,11 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                       if (!w) return;
                       setWatchStatus(w);
                       setSettings((prev) => ({ ...prev, watch_mode_enabled: w.enabled, watch_paused: w.paused }));
-                      setNotice(w.enabled ? "Sentry enabled." : "Sentry turned off.");
+                      setNoticeError(false); setNotice(w.enabled ? "Sentry enabled." : "Sentry turned off.");
                     } catch (e) {
                       const current = sentryController.getSnapshot();
                       setSettings((prev) => ({ ...prev, watch_mode_enabled: current.enabled, watch_paused: current.paused }));
-                      setNotice("Could not save Sentry change: " + (e instanceof Error ? e.message : String(e)));
+                      setNoticeError(false); setNotice("Could not save Sentry change: " + (e instanceof Error ? e.message : String(e)));
                       try {
                         setWatchStatus(await getWatchStatus());
                       } catch {
@@ -337,7 +338,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                       const w = await setWatchPaused(!sentry.paused);
                       setWatchStatus(w);
                       await sentryController.refresh();
-                      setNotice(w.paused ? "Sentry paused." : "Sentry resumed.");
+                      setNoticeError(false); setNotice(w.paused ? "Sentry paused." : "Sentry resumed.");
                     }}
                   >
                     {watchStatus?.paused ? <Play size={13} /> : <Pause size={13} />}
@@ -388,9 +389,21 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                 type="checkbox"
                 checked={Boolean(watchStatus?.start_in_tray_at_signin)}
                 onChange={async (e) => {
-                  const w = await setStartInTray(e.target.checked);
-                  setWatchStatus(w);
-                  setNotice(e.target.checked ? "Added sign-in autostart entry." : "Removed sign-in autostart entry.");
+                  // Read the checkbox before awaiting: React restores the controlled value afterwards.
+                  const on = e.target.checked;
+                  try {
+                    const w = await setStartInTray(on);
+                    setWatchStatus(w);
+                    setNoticeError(false); setNotice(w.start_in_tray_at_signin ? "Added sign-in autostart entry." : "Removed sign-in autostart entry.");
+                  } catch (err) {
+                    setNoticeError(true);
+                    setNotice("Could not " + (on ? "add" : "remove") + " the sign-in autostart entry: " + String(err).replace(/^Error:\s*/, ""));
+                    try {
+                      setWatchStatus(await getWatchStatus());
+                    } catch {
+                      // Keep the previous status.
+                    }
+                  }
                 }}
               />
             </label>
@@ -459,7 +472,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                 style={{ flexShrink: 0 }}
                 onClick={async () => {
                   const res = await relaunchAsAdmin();
-                  setNotice(res.note ?? "Requested UAC elevation.");
+                  setNoticeError(false); setNotice(res.note ?? "Requested UAC elevation.");
                 }}
               >
                 Relaunch as Admin
@@ -610,7 +623,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                     style={{ flexShrink: 0 }}
                     onClick={async () => {
                       const res = await relaunchAsAdmin();
-                      setNotice(res.note ?? "Requested UAC elevation.");
+                      setNoticeError(false); setNotice(res.note ?? "Requested UAC elevation.");
                     }}
                   >
                     Relaunch as Admin
@@ -733,10 +746,10 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                           try {
                             await keepSafeUpdateBaseline(entry.id);
                             await loadAll();
-                            setNotice("Updated baseline for " + entry.file_name);
+                            setNoticeError(false); setNotice("Updated baseline for " + entry.file_name);
                             onChanged?.();
                           } catch (e) {
-                            setNotice("Could not update " + entry.file_name + ": " + String(e));
+                            setNoticeError(false); setNotice("Could not update " + entry.file_name + ": " + String(e));
                           }
                         }}
                       >
@@ -749,10 +762,10 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                         try {
                           await removeAllowlist(entry.id);
                           await loadAll();
-                          setNotice("Removed " + entry.file_name + " from Marked safe and stopped watching it.");
+                          setNoticeError(false); setNotice("Removed " + entry.file_name + " from Marked safe and stopped watching it.");
                           onChanged?.();
                         } catch (e) {
-                          setNotice("Could not remove " + entry.file_name + ": " + String(e));
+                          setNoticeError(false); setNotice("Could not remove " + entry.file_name + ": " + String(e));
                         }
                       }}
                       aria-label={"Remove " + entry.file_name + " from Marked safe"}
@@ -773,7 +786,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                             onClick={async () => {
                               await startLearningMode(entry.id, 10);
                               await loadAll();
-                              setNotice("Learning mode active for 10 minutes on " + entry.file_name);
+                              setNoticeError(false); setNotice("Learning mode active for 10 minutes on " + entry.file_name);
                             }}
                           >
                             Learn for 10 min
@@ -797,7 +810,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                                   allowed_paths: prof.allowed_paths.filter((_, j) => j !== i),
                                 });
                                 await loadAll();
-                                setNotice("Removed allowed path from " + entry.file_name);
+                                setNoticeError(false); setNotice("Removed allowed path from " + entry.file_name);
                               }}
                             >
                               <Trash2 size={12} />
@@ -823,7 +836,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                               });
                               setProfilePathDraft((p) => ({ ...p, [entry.id]: "" }));
                               await loadAll();
-                              setNotice("Added allowed path to " + entry.file_name);
+                              setNoticeError(false); setNotice("Added allowed path to " + entry.file_name);
                             }}
                           >
                             Add
@@ -892,7 +905,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                   const res = await simulateWatchDrift();
                   setWatchStatus(res.watch_status);
                   if (res.toast) onWatchToast?.(res.toast);
-                  setNotice("Simulated drift on trusted_helper.ps1 — check Threats tab.");
+                  setNoticeError(false); setNotice("Simulated drift on trusted_helper.ps1 — check Threats tab.");
                   onChanged?.();
                 }}
               >
@@ -905,7 +918,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                   const res = await simulateWatchEtw();
                   setWatchStatus(res.watch_status);
                   if (res.toast) onWatchToast?.(res.toast);
-                  setNotice(
+                  setNoticeError(false); setNotice(
                     res.detection?.quarantined
                       ? "Replayed ETW violation (Chrome Login Data + Discord leveldb) — auto-quarantined with Restore option."
                       : "Replayed ETW violation (Chrome Login Data + Discord leveldb) — alert recorded."
@@ -922,7 +935,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                   const res = await simulateWatchSpawn();
                   setWatchStatus(res.watch_status);
                   if (res.toast) onWatchToast?.(res.toast);
-                  setNotice(
+                  setNoticeError(false); setNotice(
                     res.detection?.quarantined
                       ? "Simulated spawn + dropped executable from watched_cheat_loader.exe — auto-quarantined (opt-in setting)."
                       : "Simulated spawn + dropped executable from watched_cheat_loader.exe — recorded in Recent Activity; dropped file queued for an on-demand scan."
@@ -940,7 +953,7 @@ export function WatchView({ onChanged, onWatchToast, onOpenHelp }: WatchViewProp
                   setWatchStatus(res.watch_status);
                   if (res.toasts?.[0]) onWatchToast?.(res.toasts[0]);
                   const q = res.detections.filter((d) => d.quarantined).length;
-                  setNotice(
+                  setNoticeError(false); setNotice(
                     "Simulated Guard Everything: " + res.detections.length + " finding(s) — unsigned Temp process reading Chrome passwords, unexpected AnyDesk, unknown listener. " +
                       (q > 0 ? q + " auto-quarantined (opt-in setting)." : "Alert only; see Threats and Recent Activity.")
                   );

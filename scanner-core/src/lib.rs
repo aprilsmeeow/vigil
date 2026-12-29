@@ -13,6 +13,7 @@ pub mod integrity;
 pub mod java_runtime;
 pub mod remediation;
 pub mod memory;
+pub mod msix;
 pub mod watch;
 pub mod guard;
 pub mod hashes;

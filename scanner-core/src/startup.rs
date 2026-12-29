@@ -72,6 +72,9 @@ fn evaluate_with_prior(raw: RawStartupEntry, prior: Option<&StartupItem>) -> Sta
             target_exists = true;
             if let Ok(bytes) = fs::read(p) {
                 signature = verify_authenticode(p, &bytes);
+                if let Some(pkg) = crate::msix::package_signature(p, &bytes, &signature) {
+                    signature = pkg;
+                }
                 if matches!(
                     signature.status,
                     SignatureStatus::Unsigned | SignatureStatus::Invalid

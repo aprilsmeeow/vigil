@@ -112,6 +112,7 @@ pub fn capture_baseline(
     }
 
     let sig = verify_authenticode(path, &bytes);
+    let sig = crate::msix::package_signature(path, &bytes, &sig).unwrap_or(sig);
     let mut yara_rules: BTreeSet<String> = BTreeSet::new();
     if let Some(ref h) = hit {
         for yr in &h.classification.yara_rules {
