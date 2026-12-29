@@ -1,14 +1,16 @@
 {
   "name": "vigil",
   "private": true,
-  "version": "1.2.0",
+  "version": "1.2.1",
   "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "tauri": "tauri",
+    "build:release": "tauri build --features custom-protocol",
+    "build:release:windows": "tauri build --features custom-protocol --runner cargo-xwin --target x86_64-pc-windows-msvc --no-bundle"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",

@@ -23,8 +23,10 @@ Requires Node.js 20+, Rust (1.92+), and the Tauri v2 prerequisites on Windows 11
 
 ```bash
 npm install
-npm run tauri build
+npm run build:release
 ```
+
+`npm run build:release` runs `tauri build` with Tauri's `custom-protocol` feature, which bundles the UI inside the executable. To cross-compile the Windows x64 exe from Linux with cargo-xwin, use `npm run build:release:windows`. Don't build releases with plain `cargo build --release`: without `custom-protocol` the app tries to load the dev server (`http://127.0.0.1:5173`) instead of its own UI, so release builds without that feature are refused.
 
 ## Privacy & License
 

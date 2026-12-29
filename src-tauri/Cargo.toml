@@ -9,6 +9,11 @@ description = "Vigil — Windows 11 25H2 malware, cheat-loader, and obfuscation 
 name = "vigil_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+# Enabled by `tauri build` (or pass --features custom-protocol). Makes the app load the
+# frontend bundled inside the exe instead of the dev server URL (http://127.0.0.1:5173).
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
