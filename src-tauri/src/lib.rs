@@ -307,7 +307,7 @@ fn inspect_resource_access(file_path: String) -> Result<ResourceAccessReport, St
 #[tauri::command]
 fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
     SettingsStore::new(&state.data_dir)
-        .and_then(|s| s.load())
+        .and_then(|s| s.load_for_ui())
         .map_err(|e| e.to_string())
 }
 
@@ -375,9 +375,17 @@ fn lookup_reputation(
     state: State<'_, AppState>,
     sha256: String,
 ) -> Result<ReputationLookupResponse, String> {
-    let settings = SettingsStore::new(&state.data_dir)
+    let mut settings = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
+    if let Ok(store) = SettingsStore::new(&state.data_dir) {
+        if let Some(k) = store.api_key(scanner_core::secrets::ApiKeyKind::VirusTotal) {
+            settings.virustotal_api_key = k;
+        }
+        if let Some(k) = store.api_key(scanner_core::secrets::ApiKeyKind::MalwareBazaar) {
+            settings.malwarebazaar_auth_key = k;
+        }
+    }
     Ok(lookup_hash_reputation(&sha256, &settings))
 }
 

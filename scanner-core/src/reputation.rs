@@ -33,16 +33,7 @@ fn lookup_virustotal(sha256: &str, api_key: &str) -> ReputationProviderResult {
     }
 
     let url = format!("https://www.virustotal.com/api/v3/files/{}", sha256);
-    match run_curl_request(&[
-        "-sS",
-        "--max-time",
-        "12",
-        "-H",
-        &format!("x-apikey: {}", api_key),
-        "-w",
-        "\n%{http_code}",
-        &url,
-    ]) {
+    match run_curl_request(&virustotal_curl_args(&url), &format!("x-apikey: {}\n", api_key)) {
         Ok((status_code, body)) => parse_virustotal_response(sha256, status_code, &body),
         Err(err) => ReputationProviderResult {
             provider: "VirusTotal".to_string(),
@@ -74,20 +65,8 @@ fn lookup_malwarebazaar(sha256: &str, auth_key: &str) -> ReputationProviderResul
         };
     }
 
-    match run_curl_request(&[
-        "-sS",
-        "--max-time",
-        "12",
-        "-X",
-        "POST",
-        "-H",
-        &format!("Auth-Key: {}", auth_key),
-        "-d",
-        &format!("query=get_info&hash={}", sha256),
-        "-w",
-        "\n%{http_code}",
-        "https://mb-api.abuse.ch/api/v1/",
-    ]) {
+    let data = format!("query=get_info&hash={}", sha256);
+    match run_curl_request(&malwarebazaar_curl_args(&data), &format!("Auth-Key: {}\n", auth_key)) {
         Ok((status_code, body)) => parse_malwarebazaar_response(sha256, status_code, &body),
         Err(err) => ReputationProviderResult {
             provider: "MalwareBazaar".to_string(),
@@ -103,11 +82,56 @@ fn lookup_malwarebazaar(sha256: &str, auth_key: &str) -> ReputationProviderResul
     }
 }
 
-fn run_curl_request(args: &[&str]) -> Result<(u16, String), String> {
-    let out = Command::new("curl")
+/// curl arguments for the VirusTotal lookup. The API key is NOT among them: the
+/// "x-apikey" header is fed to curl on stdin via `-H @-`, so other processes cannot
+/// read it from the process list.
+fn virustotal_curl_args(url: &str) -> Vec<String> {
+    ["-sS", "--max-time", "12", "-H", "@-", "-w", "\n%{http_code}", url]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// curl arguments for the MalwareBazaar lookup. The Auth-Key header goes through stdin.
+fn malwarebazaar_curl_args(data: &str) -> Vec<String> {
+    [
+        "-sS",
+        "--max-time",
+        "12",
+        "-X",
+        "POST",
+        "-H",
+        "@-",
+        "-d",
+        data,
+        "-w",
+        "\n%{http_code}",
+        "https://mb-api.abuse.ch/api/v1/",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect()
+}
+
+/// Run curl, writing `stdin_headers` (one header per line) to its standard input.
+fn run_curl_request(args: &[String], stdin_headers: &str) -> Result<(u16, String), String> {
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut child = Command::new("curl")
         .args(args)
-        .output()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .map_err(|e| format!("Failed to invoke curl: {}", e))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_headers.as_bytes())
+            .map_err(|e| format!("Failed to send request headers: {}", e))?;
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("curl failed: {}", e))?;
     let raw = String::from_utf8_lossy(&out.stdout).to_string();
     if let Some((body, code_str)) = raw.rsplit_once('\n') {
         let code = code_str.trim().parse::<u16>().unwrap_or(0);
@@ -331,5 +355,24 @@ pub fn parse_malwarebazaar_response(
                 families.join(", ")
             }
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curl_args_never_contain_the_api_key() {
+        let vt_key = "vt-super-secret-key-1234";
+        let args = virustotal_curl_args("https://www.virustotal.com/api/v3/files/abc");
+        assert!(args.iter().all(|a| !a.contains(vt_key)), "{:?}", args);
+        assert!(args.windows(2).any(|w| w[0] == "-H" && w[1] == "@-"));
+
+        let mb_key = "mb-super-secret-key-5678";
+        let args = malwarebazaar_curl_args("query=get_info&hash=abc");
+        assert!(args.iter().all(|a| !a.contains(mb_key)), "{:?}", args);
+        assert!(args.windows(2).any(|w| w[0] == "-H" && w[1] == "@-"));
+        assert!(!args.iter().any(|a| a.starts_with("Auth-Key") || a.starts_with("x-apikey")));
     }
 }

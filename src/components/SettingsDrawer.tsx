@@ -354,6 +354,11 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
                   onChange={(e) => setSettings({ ...settings, malwarebazaar_auth_key: e.target.value })}
                 />
               </label>
+              <div className="card-hint" style={{ fontSize: 12 }}>
+                Keys are stored in Windows Credential Manager, not in settings.json. A saved key is
+                shown masked; leave it as is to keep it, type a new key to replace it, or clear the
+                field and save to remove it.
+              </div>
               <div>
                 <button
                   className="btn btn-primary"

@@ -18,6 +18,7 @@ pub mod resources;
 pub mod rules;
 pub mod scanner;
 pub mod schedule;
+pub mod secrets;
 pub mod settings;
 pub mod severity;
 pub mod startup;
