@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Skeleton } from "./Skeleton";
 import {
   X,
   KeyRound,
@@ -65,6 +66,7 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
   const [notice, setNotice] = useState<string | null>(null);
   const { mounted, shown } = usePresence(open);
   const [saving, setSaving] = useState(false);
+  const [loaded, setLoaded] = useState(false);
 
   const loadAll = async () => {
     try {
@@ -82,6 +84,8 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
       setHashStatus(h);
     } catch (e) {
       setNotice("Failed to load settings: " + String(e));
+    } finally {
+      setLoaded(true);
     }
   };
 
@@ -182,6 +186,7 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
         )}
 
         <div className="drawer-body">
+          {!loaded ? <Skeleton rows={5} label="Loading settings" /> : (<>
           {tab === "allowlist" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
               <p style={{ fontSize: 12, opacity: 0.8, margin: 0 }}>
@@ -408,6 +413,7 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
               </div>
             </div>
           )}
+          </>)}
         </div>
       </aside>
     </div>

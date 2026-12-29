@@ -52,6 +52,14 @@ fn parse_hash_lines(raw: &str, limit: usize) -> Vec<String> {
 }
 
 impl MalwareHashDb {
+    /// Shared, process-wide instance. Rebuilt only when the on-disk cache file changes.
+    pub fn shared(data_dir: Option<&Path>) -> std::sync::Arc<Self> {
+        use crate::cache::{file_stamp, FileStamp, KeyedCache};
+        static CACHE: KeyedCache<Option<FileStamp>, MalwareHashDb> = KeyedCache::new();
+        let key = data_dir.and_then(|d| file_stamp(&d.join(HASHES_CACHE_FILE)));
+        CACHE.get_or_load(key, || Self::load(data_dir))
+    }
+
     /// Load from local cache if present, otherwise from the bundled offline snapshot.
     pub fn load(data_dir: Option<&Path>) -> Self {
         if let Some(dir) = data_dir {
@@ -111,13 +119,8 @@ pub fn update_malware_hashes(
 
     // 1. Open MIT-licensed multi-source feed (no key required)
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    let mut cmd = std::process::Command::new(curl_bin);
+    let mut cmd = crate::proc::hidden_command(curl_bin);
     cmd.args(["-fsSL", "--max-time", "25", OPEN_FEED_URL]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
     if let Ok(out) = cmd.output() {
         if out.status.success() {
             let body = String::from_utf8_lossy(&out.stdout);
@@ -134,7 +137,7 @@ pub fn update_malware_hashes(
     // 2. Optional abuse.ch MalwareBazaar recent hashes when Auth-Key is configured
     if let Some(key) = abusech_auth_key.map(str::trim).filter(|k| !k.is_empty()) {
         // Pass Auth-Key via curl config on stdin so it never appears on the command line
-        let mut mb_cmd = std::process::Command::new(curl_bin);
+        let mut mb_cmd = crate::proc::hidden_command(curl_bin);
         mb_cmd.args([
             "-fsSL",
             "--max-time",
@@ -150,11 +153,6 @@ pub fn update_malware_hashes(
         mb_cmd.stdin(std::process::Stdio::piped());
         mb_cmd.stdout(std::process::Stdio::piped());
         mb_cmd.stderr(std::process::Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            mb_cmd.creation_flags(0x0800_0000);
-        }
         if let Ok(mut child) = mb_cmd.spawn() {
             if let Some(mut stdin) = child.stdin.take() {
                 use std::io::Write;

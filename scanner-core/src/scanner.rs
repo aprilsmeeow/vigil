@@ -116,23 +116,10 @@ pub fn default_quick_scan_targets(sandbox_root: Option<&Path>) -> Vec<PathBuf> {
         }
         paths.push(PathBuf::from("C:\\Windows\\Temp"));
 
-        // Add running user-mode process image paths
-        if let Ok(out) = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-Process | Where-Object { $_.Path } | Select-Object -ExpandProperty Path -Unique",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                for line in String::from_utf8_lossy(&out.stdout).lines() {
-                    let t = line.trim();
-                    if !t.is_empty() {
-                        paths.push(PathBuf::from(t));
-                    }
-                }
+        // Add running user-mode process image paths (native, no child process)
+        for p in crate::lineage::snapshot_processes_light() {
+            if let Some(img) = p.image_path {
+                paths.push(PathBuf::from(img));
             }
         }
     }
@@ -157,9 +144,9 @@ pub fn default_quick_scan_targets(sandbox_root: Option<&Path>) -> Vec<PathBuf> {
         }
     }
 
-    // Also include existing startup item targets
-    for item in run_startup_audit(sandbox_root) {
-        if let Some(tp) = item.target_path {
+    // Also include existing startup item targets (paths only; no full audit needed here)
+    {
+        for tp in crate::startup::startup_target_paths(sandbox_root) {
             let pb = PathBuf::from(tp);
             if pb.exists() && !paths.iter().any(|existing| existing == &pb) {
                 paths.push(pb);
@@ -461,7 +448,7 @@ where
     let mut archive_notices: Vec<ArchiveNotice> = Vec::new();
     let mut cancelled = cancel_flag.load(Ordering::Relaxed);
     let yara_ref = options.yara_engine.as_deref();
-    let hash_db = MalwareHashDb::load(options.data_dir.as_deref());
+    let hash_db = MalwareHashDb::shared(options.data_dir.as_deref());
 
     for file_path in candidate_files {
         if cancel_flag.load(Ordering::Relaxed) {

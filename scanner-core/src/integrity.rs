@@ -331,10 +331,7 @@ pub fn run_startup_integrity_check(data_dir: &Path, app_version: &str) -> Startu
 pub fn check_defender_status() -> DefenderStatus {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = Command::new("powershell.exe")
+        let out = crate::proc::hidden_command("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
@@ -343,7 +340,6 @@ pub fn check_defender_status() -> DefenderStatus {
                 "-Command",
                 "Get-MpComputerStatus | Select-Object AntivirusEnabled,RealTimeProtectionEnabled,AMServiceEnabled | ConvertTo-Json -Compress",
             ])
-            .creation_flags(CREATE_NO_WINDOW)
             .output();
         if let Ok(o) = out {
             if o.status.success() {
@@ -600,17 +596,13 @@ pub fn run_live_process_cross_view(etw_pids: &[(u32, String)]) -> Vec<HiddenProc
 pub fn run_defender_offline_scan() -> Result<String, String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        use std::process::Command;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let out = Command::new("powershell.exe")
+        let out = crate::proc::hidden_command("powershell.exe")
             .args([
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
                 "Start-MpWDOScan",
             ])
-            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .map_err(|e| format!("Failed to invoke PowerShell: {}", e))?;
         if out.status.success() {

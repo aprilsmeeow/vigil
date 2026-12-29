@@ -21,6 +21,13 @@ pub struct RawStartupEntry {
 /// Evaluate a raw startup entry: check file existence, path risk, encoded PowerShell,
 /// Authenticode signature, and static threat scan of the target binary.
 pub fn evaluate_startup_entry(raw: RawStartupEntry) -> StartupItem {
+    evaluate_with_prior(raw, None)
+}
+
+const SIG_FLAG: &str = "Unsigned or invalid signature";
+const SCAN_FLAG: &str = "Static scan flagged as";
+
+fn evaluate_with_prior(raw: RawStartupEntry, prior: Option<&StartupItem>) -> StartupItem {
     let mut flags = Vec::new();
     let cmd_low = raw.command.to_ascii_lowercase();
 
@@ -52,7 +59,17 @@ pub fn evaluate_startup_entry(raw: RawStartupEntry) -> StartupItem {
         }
 
         let p = Path::new(tp);
-        if p.exists() && p.is_file() {
+        if let Some(prev) = prior {
+            target_exists = true;
+            signature = prev.signature.clone();
+            detection_summary = prev.detection_summary.clone();
+            flags.extend(
+                prev.flags
+                    .iter()
+                    .filter(|f| f.starts_with(SIG_FLAG) || f.starts_with(SCAN_FLAG))
+                    .cloned(),
+            );
+        } else if p.exists() && p.is_file() {
             target_exists = true;
             if let Ok(bytes) = fs::read(p) {
                 signature = verify_authenticode(p, &bytes);
@@ -118,7 +135,7 @@ pub fn run_startup_audit(sandbox_root: Option<&Path>) -> Vec<StartupItem> {
     {
         let _ = sandbox_root;
         let raw_entries = collect_windows_startup_entries();
-        raw_entries.into_iter().map(evaluate_startup_entry).collect()
+        evaluate_entries(raw_entries)
     }
     #[cfg(not(windows))]
     {
@@ -127,6 +144,44 @@ pub fn run_startup_audit(sandbox_root: Option<&Path>) -> Vec<StartupItem> {
             .map(evaluate_startup_entry)
             .collect()
     }
+}
+
+/// Evaluate entries, reusing the per-file analysis when several entries share a target.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn evaluate_entries(raw_entries: Vec<RawStartupEntry>) -> Vec<StartupItem> {
+    let mut seen: std::collections::HashMap<String, StartupItem> = std::collections::HashMap::new();
+    raw_entries
+        .into_iter()
+        .map(|raw| {
+            let target = raw
+                .target_path
+                .clone()
+                .or_else(|| extract_executable_path(&raw.command));
+            let key = target.map(|t| t.to_ascii_lowercase());
+            let prior = key.as_ref().and_then(|k| seen.get(k));
+            let item = evaluate_with_prior(raw, prior);
+            if let Some(k) = key {
+                if item.target_exists && !seen.contains_key(&k) {
+                    seen.insert(k, item.clone());
+                }
+            }
+            item
+        })
+        .collect()
+}
+
+/// Target paths of startup entries, without reading or analysing the binaries.
+pub fn startup_target_paths(sandbox_root: Option<&Path>) -> Vec<String> {
+    #[cfg(windows)]
+    let raw = {
+        let _ = sandbox_root;
+        collect_windows_startup_entries()
+    };
+    #[cfg(not(windows))]
+    let raw = preview_fixture_startup_entries(sandbox_root);
+    raw.into_iter()
+        .filter_map(|r| r.target_path.or_else(|| extract_executable_path(&r.command)))
+        .collect()
 }
 
 /// Preview fixture startup entries so non-Windows browser preview demonstrates all audit states.
@@ -177,46 +232,144 @@ pub fn preview_fixture_startup_entries(sandbox_root: Option<&Path>) -> Vec<RawSt
 }
 
 #[cfg(windows)]
+mod registry {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegEnumValueW, RegOpenKeyExW, RegQueryValueExW, HKEY,
+        KEY_READ, REG_EXPAND_SZ, REG_SZ,
+    };
+    pub use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(Some(0)).collect()
+    }
+
+    fn decode(bytes: &[u8]) -> String {
+        let units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|&u| u != 0)
+            .collect();
+        String::from_utf16_lossy(&units)
+    }
+
+    /// Read-only registry key handle.
+    pub struct Key(HKEY);
+
+    impl Drop for Key {
+        fn drop(&mut self) {
+            unsafe { RegCloseKey(self.0) };
+        }
+    }
+
+    impl Key {
+        pub fn open(root: HKEY, sub: &str) -> Option<Key> {
+            let w = wide(sub);
+            let mut h: HKEY = null_mut();
+            let rc = unsafe { RegOpenKeyExW(root, w.as_ptr(), 0, KEY_READ, &mut h) };
+            (rc == ERROR_SUCCESS).then(|| Key(h))
+        }
+
+        pub fn child(&self, sub: &str) -> Option<Key> {
+            Key::open(self.0, sub)
+        }
+
+        /// All REG_SZ / REG_EXPAND_SZ values as (name, data).
+        pub fn string_values(&self) -> Vec<(String, String)> {
+            let mut out = Vec::new();
+            let mut name = vec![0u16; 16384];
+            let mut data = vec![0u8; 4096];
+            let mut idx = 0u32;
+            while idx < 10_000 {
+                let mut name_len = name.len() as u32;
+                let mut data_len = data.len() as u32;
+                let mut ty = 0u32;
+                let rc = unsafe {
+                    RegEnumValueW(self.0, idx, name.as_mut_ptr(), &mut name_len, null(), &mut ty, data.as_mut_ptr(), &mut data_len)
+                };
+                if rc == ERROR_MORE_DATA && (data_len as usize) > data.len() && data_len < 1 << 20 {
+                    data.resize(data_len as usize, 0);
+                    continue;
+                }
+                if rc == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                if rc == ERROR_SUCCESS && (ty == REG_SZ || ty == REG_EXPAND_SZ) {
+                    let n = String::from_utf16_lossy(&name[..name_len as usize]);
+                    let d = decode(&data[..(data_len as usize).min(data.len())]);
+                    out.push((n, d));
+                }
+                idx += 1;
+            }
+            out
+        }
+
+        pub fn string_value(&self, value: &str) -> Option<String> {
+            let w = wide(value);
+            let mut ty = 0u32;
+            let mut len = 0u32;
+            let rc = unsafe { RegQueryValueExW(self.0, w.as_ptr(), null(), &mut ty, null_mut(), &mut len) };
+            if rc != ERROR_SUCCESS || ty != REG_SZ || len == 0 || len > 1 << 20 {
+                return None;
+            }
+            let mut data = vec![0u8; len as usize];
+            let rc = unsafe { RegQueryValueExW(self.0, w.as_ptr(), null(), &mut ty, data.as_mut_ptr(), &mut len) };
+            (rc == ERROR_SUCCESS).then(|| decode(&data[..(len as usize).min(data.len())]))
+        }
+
+        pub fn subkeys(&self) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut name = [0u16; 256];
+            for idx in 0..10_000u32 {
+                let mut len = name.len() as u32;
+                let rc = unsafe {
+                    RegEnumKeyExW(self.0, idx, name.as_mut_ptr(), &mut len, null(), null_mut(), null_mut(), null_mut())
+                };
+                if rc != ERROR_SUCCESS {
+                    break;
+                }
+                out.push(String::from_utf16_lossy(&name[..len as usize]));
+            }
+            out
+        }
+    }
+}
+
+#[cfg(windows)]
 fn collect_windows_startup_entries() -> Vec<RawStartupEntry> {
-    use std::process::Command;
+    use registry::{Key, HKEY_CURRENT_USER as HKCU, HKEY_LOCAL_MACHINE as HKLM};
 
     let mut out = Vec::new();
 
     let reg_sources = [
-        ("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "HKCU Run"),
-        ("HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", "HKCU RunOnce"),
-        ("HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\Run", "HKLM Run"),
-        ("HKLM\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", "HKLM RunOnce"),
-        ("HKLM\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", "Winlogon"),
+        (HKCU, "HKCU", "Software\\Microsoft\\Windows\\CurrentVersion\\Run", "HKCU Run"),
+        (HKCU, "HKCU", "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", "HKCU RunOnce"),
+        (HKLM, "HKLM", "Software\\Microsoft\\Windows\\CurrentVersion\\Run", "HKLM Run"),
+        (HKLM, "HKLM", "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce", "HKLM RunOnce"),
+        (HKLM, "HKLM", "Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon", "Winlogon"),
     ];
 
-    for (key, label) in reg_sources {
-        if let Ok(res) = Command::new("reg").args(["query", key]).output() {
-            if res.status.success() {
-                let text = String::from_utf8_lossy(&res.stdout);
-                for line in text.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.contains("REG_SZ") || trimmed.contains("REG_EXPAND_SZ") {
-                        let parts: Vec<&str> = trimmed.splitn(3, "    ").collect();
-                        if parts.len() >= 3 {
-                            let name = parts[0].trim();
-                            if label == "Winlogon"
-                                && !name.eq_ignore_ascii_case("Shell")
-                                && !name.eq_ignore_ascii_case("Userinit")
-                            {
-                                continue;
-                            }
-                            let cmd = parts[2].trim().to_string();
-                            out.push(RawStartupEntry {
-                                name: name.to_string(),
-                                source: format!("{} ({})", label, key),
-                                command: cmd,
-                                target_path: None,
-                            });
-                        }
-                    }
-                }
+    for (root, hive, sub, label) in reg_sources {
+        let Some(key) = Key::open(root, sub) else { continue };
+        for (name, data) in key.string_values() {
+            let name = name.trim();
+            let cmd = data.trim();
+            if name.is_empty() || cmd.is_empty() {
+                continue;
             }
+            if label == "Winlogon"
+                && !name.eq_ignore_ascii_case("Shell")
+                && !name.eq_ignore_ascii_case("Userinit")
+            {
+                continue;
+            }
+            out.push(RawStartupEntry {
+                name: name.to_string(),
+                source: format!("{} ({}\\{})", label, hive, sub),
+                command: cmd.to_string(),
+                target_path: None,
+            });
         }
     }
 
@@ -229,7 +382,7 @@ fn collect_windows_startup_entries() -> Vec<RawStartupEntry> {
         PathBuf::from("C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\Startup");
     collect_folder_startup(&common_startup, "Common Startup Folder", &mut out);
 
-    if let Ok(res) = Command::new("schtasks")
+    if let Ok(res) = crate::proc::hidden_command("schtasks")
         .args(["/query", "/fo", "XML"])
         .output()
     {
@@ -255,34 +408,30 @@ fn collect_windows_startup_entries() -> Vec<RawStartupEntry> {
         }
     }
 
-    if let Ok(res) = Command::new("reg")
-        .args([
-            "query",
-            "HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options",
-            "/v",
-            "Debugger",
-            "/s",
-        ])
-        .output()
-    {
-        if res.status.success() {
-            let text = String::from_utf8_lossy(&res.stdout);
-            let mut current_key = String::new();
-            for line in text.lines() {
-                let t = line.trim();
-                if t.starts_with("HKEY_") {
-                    current_key = t.to_string();
-                } else if t.contains("Debugger") && t.contains("REG_SZ") {
-                    let parts: Vec<&str> = t.splitn(3, "    ").collect();
-                    if parts.len() >= 3 {
-                        let target_exe = current_key.rsplit('\\').next().unwrap_or("unknown");
-                        out.push(RawStartupEntry {
-                            name: format!("IFEO: {}", target_exe),
-                            source: "IFEO Debugger".to_string(),
-                            command: parts[2].trim().to_string(),
-                            target_path: None,
-                        });
-                    }
+    if let Some(ifeo) = Key::open(
+        HKLM,
+        "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options",
+    ) {
+        // reg /s walked nested keys too (e.g. per-filter subkeys), so check two levels.
+        let mut push = |target_exe: &str, key: &Key| {
+            if let Some(dbg) = key.string_value("Debugger") {
+                let dbg = dbg.trim();
+                if !dbg.is_empty() {
+                    out.push(RawStartupEntry {
+                        name: format!("IFEO: {}", target_exe),
+                        source: "IFEO Debugger".to_string(),
+                        command: dbg.to_string(),
+                        target_path: None,
+                    });
+                }
+            }
+        };
+        for exe in ifeo.subkeys() {
+            let Some(k) = ifeo.child(&exe) else { continue };
+            push(&exe, &k);
+            for nested in k.subkeys() {
+                if let Some(n) = k.child(&nested) {
+                    push(&nested, &n);
                 }
             }
         }

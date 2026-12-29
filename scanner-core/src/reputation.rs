@@ -4,7 +4,7 @@
 
 use crate::models::{AppSettings, ReputationLookupResponse, ReputationProviderResult};
 use chrono::Utc;
-use std::process::Command;
+use crate::proc::hidden_command;
 
 pub fn lookup_hash_reputation(sha256: &str, settings: &AppSettings) -> ReputationLookupResponse {
     let clean_hash = sha256.trim().to_ascii_lowercase();
@@ -117,7 +117,7 @@ fn malwarebazaar_curl_args(data: &str) -> Vec<String> {
 fn run_curl_request(args: &[String], stdin_headers: &str) -> Result<(u16, String), String> {
     use std::io::Write;
     use std::process::Stdio;
-    let mut child = Command::new("curl")
+    let mut child = hidden_command("curl")
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

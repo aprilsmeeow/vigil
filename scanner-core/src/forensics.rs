@@ -906,9 +906,7 @@ mod windows_impl {
     use std::ffi::OsStr;
     use std::fs;
     use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
-    use std::process::Command;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW, OpenFileById,
@@ -923,7 +921,6 @@ mod windows_impl {
         HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ,
     };
 
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const COMPRESSION_FORMAT_XPRESS_HUFF: u16 = 0x0004;
 
     #[link(name = "ntdll")]
@@ -1948,9 +1945,14 @@ mod windows_impl {
     }
 
     fn list_shadow_volumes() -> Vec<(String, Option<String>)> {
-        let out = Command::new("vssadmin")
+        static CACHE: crate::cache::TtlCache<Vec<(String, Option<String>)>> =
+            crate::cache::TtlCache::new(std::time::Duration::from_secs(60));
+        CACHE.get_or_load(query_shadow_volumes)
+    }
+
+    fn query_shadow_volumes() -> Vec<(String, Option<String>)> {
+        let out = crate::proc::hidden_command("vssadmin")
             .args(["list", "shadows"])
-            .creation_flags(CREATE_NO_WINDOW)
             .output();
         match out {
             Ok(o) if o.status.success() => {

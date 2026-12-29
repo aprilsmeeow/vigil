@@ -47,8 +47,51 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
+
+use scanner_core::cache::{TtlCache, TtlMap};
+use std::time::Duration;
+
+static STARTUP_CACHE: TtlCache<Vec<StartupItem>> = TtlCache::new(Duration::from_secs(60));
+static CROSS_VIEW_CACHE: TtlCache<Vec<scanner_core::integrity::HiddenProcessFinding>> =
+    TtlCache::new(Duration::from_secs(30));
+static HISTORY_CACHE: TtlMap<DetectionHistory> = TtlMap::new(Duration::from_secs(60), 64);
+
+/// Serializes commands that modify Vigil's on-disk stores, which used to be
+/// serialized implicitly by running on the main thread.
+static WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+fn write_lock() -> std::sync::MutexGuard<'static, ()> {
+    WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cached_startup_audit() -> Vec<StartupItem> {
+    STARTUP_CACHE.get_or_load(|| run_startup_audit(None))
+}
+
+/// Run command work on a blocking worker thread so the UI thread never waits on
+/// disk, registry, process or network I/O. No lock is held across the await.
+async fn run_blocking<T, F>(app: AppHandle, writes: bool, work: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce(&AppState, AppHandle) -> Result<T, String> + Send + 'static,
+{
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        if writes {
+            let _guard = write_lock();
+            let out = work(&state, app.clone());
+            STARTUP_CACHE.invalidate();
+            HISTORY_CACHE.clear();
+            out
+        } else {
+            work(&state, app.clone())
+        }
+    })
+    .await
+    .map_err(|e| format!("Background task failed: {}", e))?
+}
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -56,10 +99,17 @@ pub struct AppState {
     pub active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub explicit_quit: AtomicBool,
     pub etw: Arc<EtwConsumerController>,
-    pub startup_integrity: Mutex<StartupIntegrityStatus>,
+    pub startup_integrity: Arc<std::sync::OnceLock<StartupIntegrityStatus>>,
 }
 
 impl AppState {
+    /// Waits for the one-time startup integrity check. Call only from worker threads.
+    fn integrity(&self) -> StartupIntegrityStatus {
+        self.startup_integrity
+            .get_or_init(|| run_startup_integrity_check(&self.data_dir, env!("CARGO_PKG_VERSION")))
+            .clone()
+    }
+
     fn new() -> Self {
         let base_dir = ProjectDirs::from("com", "vigil", "Vigil")
             .map(|p| p.data_local_dir().to_path_buf())
@@ -80,7 +130,6 @@ impl AppState {
                 }
             }
         }
-        let startup_integrity = run_startup_integrity_check(&base_dir, env!("CARGO_PKG_VERSION"));
 
         Self {
             data_dir: base_dir,
@@ -88,7 +137,8 @@ impl AppState {
             active_cancel: Mutex::new(None),
             explicit_quit: AtomicBool::new(false),
             etw: Arc::new(EtwConsumerController::new()),
-            startup_integrity: Mutex::new(startup_integrity),
+            // Computed off the main thread: it hashes the exe and queries Defender via PowerShell.
+            startup_integrity: Arc::new(std::sync::OnceLock::new()),
         }
     }
 }
@@ -102,7 +152,11 @@ pub struct DefaultTargetsResponse {
 }
 
 #[tauri::command]
-fn get_default_scan_targets(state: State<'_, AppState>) -> DefaultTargetsResponse {
+async fn get_default_scan_targets(app: AppHandle) -> Result<DefaultTargetsResponse, String> {
+    run_blocking(app, false, move |state, _app| Ok(get_default_scan_targets_impl(state))).await
+}
+
+fn get_default_scan_targets_impl(state: &AppState) -> DefaultTargetsResponse {
     let full = default_full_scan_targets()
         .into_iter()
         .map(|p| p.to_string_lossy().to_string())
@@ -120,26 +174,25 @@ fn get_default_scan_targets(state: State<'_, AppState>) -> DefaultTargetsRespons
 }
 
 #[tauri::command]
-fn start_scan(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    mode: String,
-    custom_path: Option<String>,
-    include_memory_scan: Option<bool>,
-    include_driver_audit: Option<bool>,
-) -> Result<String, String> {
-    let mut guard = state
+async fn start_scan(app: AppHandle, mode: String, custom_path: Option<String>, include_memory_scan: Option<bool>, include_driver_audit: Option<bool>) -> Result<String, String> {
+    run_blocking(app, false, move |state, app| start_scan_impl(app, state, mode, custom_path, include_memory_scan, include_driver_audit)).await
+}
+
+fn start_scan_impl(app: AppHandle, state: &AppState, mode: String, custom_path: Option<String>, include_memory_scan: Option<bool>, include_driver_audit: Option<bool>) -> Result<String, String> {
+    // Held only to reserve the slot; preparation below happens without it so cancel stays responsive.
+    let guard = state
         .active_cancel
         .lock()
         .map_err(|_| "Scanner state lock poisoned".to_string())?;
     if guard.is_some() {
         return Err("A scan is already running".to_string());
     }
+    drop(guard);
 
     let settings = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
-    let yara = Arc::new(YaraEngine::load_with_bundled(&settings.yara_rule_folders));
+    let yara = YaraEngine::shared(&settings.yara_rule_folders);
     let allowlist = AllowlistStore::new(&state.data_dir)
         .and_then(|s| s.list())
         .unwrap_or_default();
@@ -213,6 +266,13 @@ fn start_scan(
         }
     };
 
+    let mut guard = state
+        .active_cancel
+        .lock()
+        .map_err(|_| "Scanner state lock poisoned".to_string())?;
+    if guard.is_some() {
+        return Err("A scan is already running".to_string());
+    }
     let cancel_flag = Arc::new(AtomicBool::new(false));
     *guard = Some(cancel_flag.clone());
     drop(guard);
@@ -229,8 +289,14 @@ fn start_scan(
             }
         });
 
-        if let Ok(store) = ScanHistoryStore::new(&data_dir) {
-            let _ = store.save_record(record.clone());
+        if !record.startup_audit.is_empty() {
+            STARTUP_CACHE.put(record.startup_audit.clone());
+        }
+        {
+            let _w = write_lock();
+            if let Ok(store) = ScanHistoryStore::new(&data_dir) {
+                let _ = store.save_record(record.clone());
+            }
         }
 
         let _ = app_handle.emit("scan-complete", &record);
@@ -243,7 +309,11 @@ fn start_scan(
 }
 
 #[tauri::command]
-fn cancel_scan(state: State<'_, AppState>) -> Result<bool, String> {
+async fn cancel_scan(app: AppHandle) -> Result<bool, String> {
+    run_blocking(app, false, move |state, _app| cancel_scan_impl(state)).await
+}
+
+fn cancel_scan_impl(state: &AppState) -> Result<bool, String> {
     let guard = state
         .active_cancel
         .lock()
@@ -257,30 +327,44 @@ fn cancel_scan(state: State<'_, AppState>) -> Result<bool, String> {
 }
 
 #[tauri::command]
-fn get_scan_history(state: State<'_, AppState>) -> Result<Vec<ScanRecord>, String> {
+async fn get_scan_history(app: AppHandle) -> Result<Vec<ScanRecord>, String> {
+    run_blocking(app, false, move |state, _app| get_scan_history_impl(state)).await
+}
+
+fn get_scan_history_impl(state: &AppState) -> Result<Vec<ScanRecord>, String> {
     let store = ScanHistoryStore::new(&state.data_dir).map_err(|e| e.to_string())?;
     store.list().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_scan_by_id(state: State<'_, AppState>, scan_id: String) -> Result<Option<ScanRecord>, String> {
+async fn get_scan_by_id(app: AppHandle, scan_id: String) -> Result<Option<ScanRecord>, String> {
+    run_blocking(app, false, move |state, _app| get_scan_by_id_impl(state, scan_id)).await
+}
+
+fn get_scan_by_id_impl(state: &AppState, scan_id: String) -> Result<Option<ScanRecord>, String> {
     let store = ScanHistoryStore::new(&state.data_dir).map_err(|e| e.to_string())?;
     store.get(&scan_id).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_startup_audit() -> Vec<StartupItem> {
-    run_startup_audit(None)
+async fn get_startup_audit(app: AppHandle, force: Option<bool>) -> Result<Vec<StartupItem>, String> {
+    run_blocking(app, false, move |_state, _app| Ok(get_startup_audit_impl(force))).await
+}
+
+fn get_startup_audit_impl(force: Option<bool>) -> Vec<StartupItem> {
+    if force.unwrap_or(false) {
+        STARTUP_CACHE.refresh(|| run_startup_audit(None))
+    } else {
+        cached_startup_audit()
+    }
 }
 
 #[tauri::command]
-fn quarantine_threat(
-    state: State<'_, AppState>,
-    file_path: String,
-    classification_label: String,
-    severity: SeverityLevel,
-    description: String,
-) -> Result<QuarantineEntry, String> {
+async fn quarantine_threat(app: AppHandle, file_path: String, classification_label: String, severity: SeverityLevel, description: String) -> Result<QuarantineEntry, String> {
+    run_blocking(app, true, move |state, _app| quarantine_threat_impl(state, file_path, classification_label, severity, description)).await
+}
+
+fn quarantine_threat_impl(state: &AppState, file_path: String, classification_label: String, severity: SeverityLevel, description: String) -> Result<QuarantineEntry, String> {
     let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
     let entry = vault
         .quarantine_file(
@@ -298,13 +382,21 @@ fn quarantine_threat(
 }
 
 #[tauri::command]
-fn list_quarantined(state: State<'_, AppState>) -> Result<Vec<QuarantineEntry>, String> {
+async fn list_quarantined(app: AppHandle) -> Result<Vec<QuarantineEntry>, String> {
+    run_blocking(app, false, move |state, _app| list_quarantined_impl(state)).await
+}
+
+fn list_quarantined_impl(state: &AppState) -> Result<Vec<QuarantineEntry>, String> {
     let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
     vault.list().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn restore_quarantined(state: State<'_, AppState>, id: String) -> Result<RestoreResult, String> {
+async fn restore_quarantined(app: AppHandle, id: String) -> Result<RestoreResult, String> {
+    run_blocking(app, true, move |state, _app| restore_quarantined_impl(state, id)).await
+}
+
+fn restore_quarantined_impl(state: &AppState, id: String) -> Result<RestoreResult, String> {
     let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
     let restored = vault.restore(&id).map_err(|e| e.to_string())?;
 
@@ -315,7 +407,11 @@ fn restore_quarantined(state: State<'_, AppState>, id: String) -> Result<Restore
 }
 
 #[tauri::command]
-fn inspect_resource_access(file_path: String) -> Result<ResourceAccessReport, String> {
+async fn inspect_resource_access(app: AppHandle, file_path: String) -> Result<ResourceAccessReport, String> {
+    run_blocking(app, false, move |_state, _app| inspect_resource_access_impl(file_path)).await
+}
+
+fn inspect_resource_access_impl(file_path: String) -> Result<ResourceAccessReport, String> {
     let path = PathBuf::from(&file_path);
     if !path.exists() {
         return Err(format!("File no longer exists at {}", file_path));
@@ -333,14 +429,22 @@ fn inspect_resource_access(file_path: String) -> Result<ResourceAccessReport, St
 }
 
 #[tauri::command]
-fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+async fn get_settings(app: AppHandle) -> Result<AppSettings, String> {
+    run_blocking(app, false, move |state, _app| get_settings_impl(state)).await
+}
+
+fn get_settings_impl(state: &AppState) -> Result<AppSettings, String> {
     SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load_for_ui())
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
+async fn save_settings(app: AppHandle, settings: AppSettings) -> Result<AppSettings, String> {
+    run_blocking(app, true, move |state, _app| save_settings_impl(state, settings)).await
+}
+
+fn save_settings_impl(state: &AppState, settings: AppSettings) -> Result<AppSettings, String> {
     let saved = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.save_preferences(settings))
         .map_err(|e| e.to_string())?;
@@ -349,29 +453,35 @@ fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<Ap
 }
 
 #[tauri::command]
-fn get_yara_status(state: State<'_, AppState>) -> Result<YaraStatusReport, String> {
+async fn get_yara_status(app: AppHandle) -> Result<YaraStatusReport, String> {
+    run_blocking(app, false, move |state, _app| get_yara_status_impl(state)).await
+}
+
+fn get_yara_status_impl(state: &AppState) -> Result<YaraStatusReport, String> {
     let settings = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
-    let engine = YaraEngine::load_with_bundled(&settings.yara_rule_folders);
+    let engine = YaraEngine::shared(&settings.yara_rule_folders);
     Ok(engine.status_report())
 }
 
 #[tauri::command]
-fn list_allowlist(state: State<'_, AppState>) -> Result<Vec<AllowlistEntry>, String> {
+async fn list_allowlist(app: AppHandle) -> Result<Vec<AllowlistEntry>, String> {
+    run_blocking(app, false, move |state, _app| list_allowlist_impl(state)).await
+}
+
+fn list_allowlist_impl(state: &AppState) -> Result<Vec<AllowlistEntry>, String> {
     AllowlistStore::new(&state.data_dir)
         .and_then(|s| s.list())
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn add_allowlist(
-    state: State<'_, AppState>,
-    sha256: String,
-    path: Option<String>,
-    file_name: String,
-    reason: String,
-) -> Result<AllowlistEntry, String> {
+async fn add_allowlist(app: AppHandle, sha256: String, path: Option<String>, file_name: String, reason: String) -> Result<AllowlistEntry, String> {
+    run_blocking(app, true, move |state, _app| add_allowlist_impl(state, sha256, path, file_name, reason)).await
+}
+
+fn add_allowlist_impl(state: &AppState, sha256: String, path: Option<String>, file_name: String, reason: String) -> Result<AllowlistEntry, String> {
     let entry = AllowlistStore::new(&state.data_dir)
         .and_then(|s| s.add(sha256.clone(), path, file_name, reason))
         .map_err(|e| e.to_string())?;
@@ -382,7 +492,11 @@ fn add_allowlist(
 }
 
 #[tauri::command]
-fn remove_allowlist(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+async fn remove_allowlist(app: AppHandle, id: String) -> Result<bool, String> {
+    run_blocking(app, true, move |state, _app| remove_allowlist_impl(state, id)).await
+}
+
+fn remove_allowlist_impl(state: &AppState, id: String) -> Result<bool, String> {
     let sha = AllowlistStore::new(&state.data_dir)
         .and_then(|s| s.list())
         .ok()
@@ -399,10 +513,11 @@ fn remove_allowlist(state: State<'_, AppState>, id: String) -> Result<bool, Stri
 }
 
 #[tauri::command]
-fn lookup_reputation(
-    state: State<'_, AppState>,
-    sha256: String,
-) -> Result<ReputationLookupResponse, String> {
+async fn lookup_reputation(app: AppHandle, sha256: String) -> Result<ReputationLookupResponse, String> {
+    run_blocking(app, false, move |state, _app| lookup_reputation_impl(state, sha256)).await
+}
+
+fn lookup_reputation_impl(state: &AppState, sha256: String) -> Result<ReputationLookupResponse, String> {
     let mut settings = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
@@ -418,12 +533,11 @@ fn lookup_reputation(
 }
 
 #[tauri::command]
-fn export_report_file(
-    state: State<'_, AppState>,
-    scan_id: String,
-    format: String,
-    dest_path: String,
-) -> Result<String, String> {
+async fn export_report_file(app: AppHandle, scan_id: String, format: String, dest_path: String) -> Result<String, String> {
+    run_blocking(app, false, move |state, _app| export_report_file_impl(state, scan_id, format, dest_path)).await
+}
+
+fn export_report_file_impl(state: &AppState, scan_id: String, format: String, dest_path: String) -> Result<String, String> {
     let rec = ScanHistoryStore::new(&state.data_dir)
         .and_then(|s| s.get(&scan_id))
         .map_err(|e| e.to_string())?
@@ -444,31 +558,33 @@ fn export_report_file(
 }
 
 #[tauri::command]
-fn list_schedules(state: State<'_, AppState>) -> Result<Vec<ScanSchedule>, String> {
+async fn list_schedules(app: AppHandle) -> Result<Vec<ScanSchedule>, String> {
+    run_blocking(app, false, move |state, _app| list_schedules_impl(state)).await
+}
+
+fn list_schedules_impl(state: &AppState) -> Result<Vec<ScanSchedule>, String> {
     ScheduleStore::new(&state.data_dir)
         .and_then(|s| s.list())
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn get_due_schedules(state: State<'_, AppState>) -> Result<Vec<ScanSchedule>, String> {
+async fn get_due_schedules(app: AppHandle) -> Result<Vec<ScanSchedule>, String> {
+    run_blocking(app, false, move |state, _app| get_due_schedules_impl(state)).await
+}
+
+fn get_due_schedules_impl(state: &AppState) -> Result<Vec<ScanSchedule>, String> {
     ScheduleStore::new(&state.data_dir)
         .and_then(|s| s.due_schedules(Utc::now()))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn create_schedule(
-    state: State<'_, AppState>,
-    name: String,
-    frequency: ScheduleFrequency,
-    time_hhmm: String,
-    day_of_week: Option<u8>,
-    day_of_month: Option<u8>,
-    scan_mode: String,
-    custom_path: Option<String>,
-    launch_at_scheduled_time: bool,
-) -> Result<ScanSchedule, String> {
+async fn create_schedule(app: AppHandle, name: String, frequency: ScheduleFrequency, time_hhmm: String, day_of_week: Option<u8>, day_of_month: Option<u8>, scan_mode: String, custom_path: Option<String>, launch_at_scheduled_time: bool) -> Result<ScanSchedule, String> {
+    run_blocking(app, true, move |state, _app| create_schedule_impl(state, name, frequency, time_hhmm, day_of_week, day_of_month, scan_mode, custom_path, launch_at_scheduled_time)).await
+}
+
+fn create_schedule_impl(state: &AppState, name: String, frequency: ScheduleFrequency, time_hhmm: String, day_of_week: Option<u8>, day_of_month: Option<u8>, scan_mode: String, custom_path: Option<String>, launch_at_scheduled_time: bool) -> Result<ScanSchedule, String> {
     ScheduleStore::new(&state.data_dir)
         .and_then(|s| {
             s.create(
@@ -486,29 +602,33 @@ fn create_schedule(
 }
 
 #[tauri::command]
-fn toggle_schedule_task(
-    state: State<'_, AppState>,
-    id: String,
-    enable: bool,
-) -> Result<ScanSchedule, String> {
+async fn toggle_schedule_task(app: AppHandle, id: String, enable: bool) -> Result<ScanSchedule, String> {
+    run_blocking(app, true, move |state, _app| toggle_schedule_task_impl(state, id, enable)).await
+}
+
+fn toggle_schedule_task_impl(state: &AppState, id: String, enable: bool) -> Result<ScanSchedule, String> {
     ScheduleStore::new(&state.data_dir)
         .and_then(|s| s.toggle_launch_task(&id, enable))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn delete_schedule(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+async fn delete_schedule(app: AppHandle, id: String) -> Result<bool, String> {
+    run_blocking(app, true, move |state, _app| delete_schedule_impl(state, id)).await
+}
+
+fn delete_schedule_impl(state: &AppState, id: String) -> Result<bool, String> {
     ScheduleStore::new(&state.data_dir)
         .and_then(|s| s.delete(&id))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn record_schedule_run(
-    state: State<'_, AppState>,
-    id: String,
-    result_summary: String,
-) -> Result<ScanSchedule, String> {
+async fn record_schedule_run(app: AppHandle, id: String, result_summary: String) -> Result<ScanSchedule, String> {
+    run_blocking(app, true, move |state, _app| record_schedule_run_impl(state, id, result_summary)).await
+}
+
+fn record_schedule_run_impl(state: &AppState, id: String, result_summary: String) -> Result<ScanSchedule, String> {
     ScheduleStore::new(&state.data_dir)
         .and_then(|s| s.record_run(&id, result_summary))
         .map_err(|e| e.to_string())
@@ -516,22 +636,38 @@ fn record_schedule_run(
 
 
 #[tauri::command]
-fn get_loldrivers_status(state: State<'_, AppState>) -> LolDriversStatus {
-    LolDriversDb::load(Some(&state.data_dir)).status()
+async fn get_loldrivers_status(app: AppHandle) -> Result<LolDriversStatus, String> {
+    run_blocking(app, false, move |state, _app| Ok(get_loldrivers_status_impl(state))).await
+}
+
+fn get_loldrivers_status_impl(state: &AppState) -> LolDriversStatus {
+    LolDriversDb::shared(Some(&state.data_dir)).status()
 }
 
 #[tauri::command]
-fn update_loldrivers(state: State<'_, AppState>) -> Result<LolDriversStatus, String> {
+async fn update_loldrivers(app: AppHandle) -> Result<LolDriversStatus, String> {
+    run_blocking(app, false, move |state, _app| update_loldrivers_impl(state)).await
+}
+
+fn update_loldrivers_impl(state: &AppState) -> Result<LolDriversStatus, String> {
     update_loldrivers_from_network(&state.data_dir)
 }
 
 #[tauri::command]
-fn get_malware_hashes_status(state: State<'_, AppState>) -> MalwareHashStatus {
-    MalwareHashDb::load(Some(&state.data_dir)).status()
+async fn get_malware_hashes_status(app: AppHandle) -> Result<MalwareHashStatus, String> {
+    run_blocking(app, false, move |state, _app| Ok(get_malware_hashes_status_impl(state))).await
+}
+
+fn get_malware_hashes_status_impl(state: &AppState) -> MalwareHashStatus {
+    MalwareHashDb::shared(Some(&state.data_dir)).status()
 }
 
 #[tauri::command]
-fn update_malware_hashes_feed(state: State<'_, AppState>) -> Result<MalwareHashStatus, String> {
+async fn update_malware_hashes_feed(app: AppHandle) -> Result<MalwareHashStatus, String> {
+    run_blocking(app, false, move |state, _app| update_malware_hashes_feed_impl(state)).await
+}
+
+fn update_malware_hashes_feed_impl(state: &AppState) -> Result<MalwareHashStatus, String> {
     let settings = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
@@ -541,18 +677,16 @@ fn update_malware_hashes_feed(state: State<'_, AppState>) -> Result<MalwareHashS
 }
 
 #[tauri::command]
-fn allow_and_watch_detection(
-    state: State<'_, AppState>,
-    sha256: String,
-    path: Option<String>,
-    file_name: String,
-    reason: Option<String>,
-) -> Result<AllowlistEntry, String> {
+async fn allow_and_watch_detection(app: AppHandle, sha256: String, path: Option<String>, file_name: String, reason: Option<String>) -> Result<AllowlistEntry, String> {
+    run_blocking(app, true, move |state, _app| allow_and_watch_detection_impl(state, sha256, path, file_name, reason)).await
+}
+
+fn allow_and_watch_detection_impl(state: &AppState, sha256: String, path: Option<String>, file_name: String, reason: Option<String>) -> Result<AllowlistEntry, String> {
     let settings = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
-    let yara = YaraEngine::load_with_bundled(&settings.yara_rule_folders);
-    let startup = run_startup_audit(None);
+    let yara = YaraEngine::shared(&settings.yara_rule_folders);
+    let startup = cached_startup_audit();
     let store = AllowlistStore::new(&state.data_dir).map_err(|e| e.to_string())?;
     let entry = store
         .allow_and_watch(
@@ -562,7 +696,7 @@ fn allow_and_watch_detection(
             reason
                 .as_deref()
                 .unwrap_or("Allowed & watched via one-click cheat protection"),
-            Some(&yara),
+            Some(&*yara),
             &startup,
             None,
             15,
@@ -579,37 +713,38 @@ fn allow_and_watch_detection(
 
 
 #[tauri::command]
-fn keep_safe_update_baseline(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<AllowlistEntry, String> {
+async fn keep_safe_update_baseline(app: AppHandle, id: String) -> Result<AllowlistEntry, String> {
+    run_blocking(app, true, move |state, _app| keep_safe_update_baseline_impl(state, id)).await
+}
+
+fn keep_safe_update_baseline_impl(state: &AppState, id: String) -> Result<AllowlistEntry, String> {
     let settings = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
-    let yara = YaraEngine::load_with_bundled(&settings.yara_rule_folders);
-    let startup = run_startup_audit(None);
+    let yara = YaraEngine::shared(&settings.yara_rule_folders);
+    let startup = cached_startup_audit();
     AllowlistStore::new(&state.data_dir)
-        .and_then(|s| s.update_baseline(&id, Some(&yara), &startup))
+        .and_then(|s| s.update_baseline(&id, Some(&*yara), &startup))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn update_allowlist_behavior_profile(
-    state: State<'_, AppState>,
-    id: String,
-    profile: BehaviorProfile,
-) -> Result<AllowlistEntry, String> {
+async fn update_allowlist_behavior_profile(app: AppHandle, id: String, profile: BehaviorProfile) -> Result<AllowlistEntry, String> {
+    run_blocking(app, true, move |state, _app| update_allowlist_behavior_profile_impl(state, id, profile)).await
+}
+
+fn update_allowlist_behavior_profile_impl(state: &AppState, id: String, profile: BehaviorProfile) -> Result<AllowlistEntry, String> {
     AllowlistStore::new(&state.data_dir)
         .and_then(|s| s.update_behavior_profile(&id, profile))
         .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn start_allowlist_learning_mode(
-    state: State<'_, AppState>,
-    id: String,
-    minutes: u32,
-) -> Result<AllowlistEntry, String> {
+async fn start_allowlist_learning_mode(app: AppHandle, id: String, minutes: u32) -> Result<AllowlistEntry, String> {
+    run_blocking(app, true, move |state, _app| start_allowlist_learning_mode_impl(state, id, minutes)).await
+}
+
+fn start_allowlist_learning_mode_impl(state: &AppState, id: String, minutes: u32) -> Result<AllowlistEntry, String> {
     AllowlistStore::new(&state.data_dir)
         .and_then(|s| s.start_learning_mode(&id, minutes))
         .map_err(|e| e.to_string())
@@ -651,14 +786,11 @@ fn build_watch_status(data_dir: &PathBuf, etw: &EtwConsumerController) -> WatchS
 
 
 #[tauri::command]
-fn quarantine_family(
-    state: State<'_, AppState>,
-    file_path: String,
-    classification_label: String,
-    severity: SeverityLevel,
-    description: String,
-    related_paths: Vec<String>,
-) -> Result<scanner_core::lineage::FamilyQuarantineResult, String> {
+async fn quarantine_family(app: AppHandle, file_path: String, classification_label: String, severity: SeverityLevel, description: String, related_paths: Vec<String>) -> Result<scanner_core::lineage::FamilyQuarantineResult, String> {
+    run_blocking(app, true, move |state, _app| quarantine_family_impl(state, file_path, classification_label, severity, description, related_paths)).await
+}
+
+fn quarantine_family_impl(state: &AppState, file_path: String, classification_label: String, severity: SeverityLevel, description: String, related_paths: Vec<String>) -> Result<scanner_core::lineage::FamilyQuarantineResult, String> {
     let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
     let res = scanner_core::lineage::quarantine_family(
         &vault,
@@ -677,10 +809,11 @@ fn quarantine_family(
 }
 
 #[tauri::command]
-fn restore_family(
-    state: State<'_, AppState>,
-    family_group_id: String,
-) -> Result<scanner_core::lineage::FamilyRestoreResult, String> {
+async fn restore_family(app: AppHandle, family_group_id: String) -> Result<scanner_core::lineage::FamilyRestoreResult, String> {
+    run_blocking(app, true, move |state, _app| restore_family_impl(state, family_group_id)).await
+}
+
+fn restore_family_impl(state: &AppState, family_group_id: String) -> Result<scanner_core::lineage::FamilyRestoreResult, String> {
     let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
     let res = scanner_core::lineage::restore_family(&vault, &family_group_id)?;
     if let Ok(store) = ScanHistoryStore::new(&state.data_dir) {
@@ -692,12 +825,20 @@ fn restore_family(
 }
 
 #[tauri::command]
-fn get_watch_status(state: State<'_, AppState>) -> WatchStatus {
+async fn get_watch_status(app: AppHandle) -> Result<WatchStatus, String> {
+    run_blocking(app, false, move |state, _app| Ok(get_watch_status_impl(state))).await
+}
+
+fn get_watch_status_impl(state: &AppState) -> WatchStatus {
     build_watch_status(&state.data_dir, &state.etw)
 }
 
 #[tauri::command]
-fn set_watch_mode(state: State<'_, AppState>, enabled: bool) -> Result<WatchStatus, String> {
+async fn set_watch_mode(app: AppHandle, enabled: bool) -> Result<WatchStatus, String> {
+    run_blocking(app, true, move |state, _app| set_watch_mode_impl(state, enabled)).await
+}
+
+fn set_watch_mode_impl(state: &AppState, enabled: bool) -> Result<WatchStatus, String> {
     let store = SettingsStore::new(&state.data_dir).map_err(|e| e.to_string())?;
     let s = store
         .set_watch_mode(Some(enabled))
@@ -707,7 +848,11 @@ fn set_watch_mode(state: State<'_, AppState>, enabled: bool) -> Result<WatchStat
 }
 
 #[tauri::command]
-fn set_watch_paused(state: State<'_, AppState>, paused: bool) -> Result<WatchStatus, String> {
+async fn set_watch_paused(app: AppHandle, paused: bool) -> Result<WatchStatus, String> {
+    run_blocking(app, true, move |state, _app| set_watch_paused_impl(state, paused)).await
+}
+
+fn set_watch_paused_impl(state: &AppState, paused: bool) -> Result<WatchStatus, String> {
     let store = SettingsStore::new(&state.data_dir).map_err(|e| e.to_string())?;
     let s = store
         .update(|s| s.watch_paused = paused)
@@ -717,7 +862,11 @@ fn set_watch_paused(state: State<'_, AppState>, paused: bool) -> Result<WatchSta
 }
 
 #[tauri::command]
-fn set_start_in_tray(state: State<'_, AppState>, enabled: bool) -> Result<WatchStatus, String> {
+async fn set_start_in_tray(app: AppHandle, enabled: bool) -> Result<WatchStatus, String> {
+    run_blocking(app, true, move |state, _app| set_start_in_tray_impl(state, enabled)).await
+}
+
+fn set_start_in_tray_impl(state: &AppState, enabled: bool) -> Result<WatchStatus, String> {
     set_start_in_tray_at_signin(enabled)?;
     let store = SettingsStore::new(&state.data_dir).map_err(|e| e.to_string())?;
     store
@@ -817,9 +966,9 @@ fn spawn_passive_watch_loop(app: AppHandle, data_dir: PathBuf, vault_dir: PathBu
 
                 let ready = debouncer.drain_ready(Instant::now());
                 if !ready.is_empty() {
-                    let yara = YaraEngine::load_with_bundled(&settings.yara_rule_folders);
+                    let yara = YaraEngine::shared(&settings.yara_rule_folders);
                     for p in ready {
-                        let dets = handle_watched_file_event(&p, &data_dir, Some(&yara));
+                        let dets = handle_watched_file_event(&p, &data_dir, Some(&*yara));
                         for det in dets {
                             if should_emit_toast(det.severity, settings.watch_toast_min_severity) {
                                 let toast = ToastRecord {
@@ -859,11 +1008,17 @@ fn spawn_passive_watch_loop(app: AppHandle, data_dir: PathBuf, vault_dir: PathBu
 
 
 #[tauri::command]
-fn get_detection_history(
-    state: State<'_, AppState>,
-    file_path: String,
-    sha256: String,
-) -> Result<DetectionHistory, String> {
+async fn get_detection_history(app: AppHandle, file_path: String, sha256: String, force: Option<bool>) -> Result<DetectionHistory, String> {
+    run_blocking(app, false, move |state, _app| get_detection_history_impl(state, file_path, sha256, force)).await
+}
+
+fn get_detection_history_impl(state: &AppState, file_path: String, sha256: String, force: Option<bool>) -> Result<DetectionHistory, String> {
+    let cache_key = format!("{}|{}", file_path, sha256);
+    if !force.unwrap_or(false) {
+        if let Some(hit) = HISTORY_CACHE.get(&cache_key) {
+            return Ok(hit);
+        }
+    }
     let known: Vec<(String, String)> = ScanHistoryStore::new(&state.data_dir)
         .and_then(|s| s.list())
         .ok()
@@ -875,22 +1030,26 @@ fn get_detection_history(
                 .collect()
         })
         .unwrap_or_default();
-    Ok(collect_detection_history(&file_path, &sha256, &known))
+    let history = collect_detection_history(&file_path, &sha256, &known);
+    HISTORY_CACHE.put(cache_key, history.clone());
+    Ok(history)
 }
 
 #[tauri::command]
-fn get_running_processes_for_file(file_path: String) -> Vec<RunningProcessInfo> {
+async fn get_running_processes_for_file(app: AppHandle, file_path: String) -> Result<Vec<RunningProcessInfo>, String> {
+    run_blocking(app, false, move |_state, _app| Ok(get_running_processes_for_file_impl(file_path))).await
+}
+
+fn get_running_processes_for_file_impl(file_path: String) -> Vec<RunningProcessInfo> {
     find_running_processes_for_file(&file_path)
 }
 
 #[tauri::command]
-fn stop_and_quarantine(
-    state: State<'_, AppState>,
-    file_path: String,
-    classification_label: String,
-    severity: SeverityLevel,
-    description: String,
-) -> Result<StopAndQuarantineResult, String> {
+async fn stop_and_quarantine(app: AppHandle, file_path: String, classification_label: String, severity: SeverityLevel, description: String) -> Result<StopAndQuarantineResult, String> {
+    run_blocking(app, true, move |state, _app| stop_and_quarantine_impl(state, file_path, classification_label, severity, description)).await
+}
+
+fn stop_and_quarantine_impl(state: &AppState, file_path: String, classification_label: String, severity: SeverityLevel, description: String) -> Result<StopAndQuarantineResult, String> {
     let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
     let res = stop_and_quarantine_file(
         &vault,
@@ -908,13 +1067,11 @@ fn stop_and_quarantine(
 }
 
 #[tauri::command]
-fn schedule_quarantine_on_reboot(
-    state: State<'_, AppState>,
-    file_path: String,
-    classification_label: String,
-    severity: SeverityLevel,
-    description: String,
-) -> Result<PendingRebootEntry, String> {
+async fn schedule_quarantine_on_reboot(app: AppHandle, file_path: String, classification_label: String, severity: SeverityLevel, description: String) -> Result<PendingRebootEntry, String> {
+    run_blocking(app, true, move |state, _app| schedule_quarantine_on_reboot_impl(state, file_path, classification_label, severity, description)).await
+}
+
+fn schedule_quarantine_on_reboot_impl(state: &AppState, file_path: String, classification_label: String, severity: SeverityLevel, description: String) -> Result<PendingRebootEntry, String> {
     let store = PendingRebootStore::new(&state.vault_dir);
     store.schedule(
         std::path::Path::new(&file_path),
@@ -925,35 +1082,49 @@ fn schedule_quarantine_on_reboot(
 }
 
 #[tauri::command]
-fn list_pending_reboot_quarantines(state: State<'_, AppState>) -> Vec<PendingRebootEntry> {
+async fn list_pending_reboot_quarantines(app: AppHandle) -> Result<Vec<PendingRebootEntry>, String> {
+    run_blocking(app, false, move |state, _app| Ok(list_pending_reboot_quarantines_impl(state))).await
+}
+
+fn list_pending_reboot_quarantines_impl(state: &AppState) -> Vec<PendingRebootEntry> {
     PendingRebootStore::new(&state.vault_dir).list()
 }
 
 #[tauri::command]
-fn cancel_pending_reboot_quarantine(
-    state: State<'_, AppState>,
-    id: String,
-) -> Result<bool, String> {
+async fn cancel_pending_reboot_quarantine(app: AppHandle, id: String) -> Result<bool, String> {
+    run_blocking(app, true, move |state, _app| cancel_pending_reboot_quarantine_impl(state, id)).await
+}
+
+fn cancel_pending_reboot_quarantine_impl(state: &AppState, id: String) -> Result<bool, String> {
     PendingRebootStore::new(&state.vault_dir).cancel(&id)
 }
 
 #[tauri::command]
-fn get_startup_integrity(state: State<'_, AppState>) -> StartupIntegrityStatus {
-    state.startup_integrity.lock().unwrap().clone()
+async fn get_startup_integrity(app: AppHandle) -> Result<StartupIntegrityStatus, String> {
+    run_blocking(app, false, move |state, _app| Ok(get_startup_integrity_impl(state))).await
+}
+
+fn get_startup_integrity_impl(state: &AppState) -> StartupIntegrityStatus {
+    state.integrity()
 }
 
 #[tauri::command]
-fn get_rootkit_assessment(
-    state: State<'_, AppState>,
-    vulnerable_drivers: Vec<String>,
-) -> RootkitAssessment {
-    let hidden_procs = run_live_process_cross_view(&[]);
-    let integrity = state.startup_integrity.lock().unwrap().clone();
+async fn get_rootkit_assessment(app: AppHandle, vulnerable_drivers: Vec<String>) -> Result<RootkitAssessment, String> {
+    run_blocking(app, false, move |state, _app| Ok(get_rootkit_assessment_impl(state, vulnerable_drivers))).await
+}
+
+fn get_rootkit_assessment_impl(state: &AppState, vulnerable_drivers: Vec<String>) -> RootkitAssessment {
+    let hidden_procs = CROSS_VIEW_CACHE.get_stale_while_revalidate(|| run_live_process_cross_view(&[]));
+    let integrity = state.integrity();
     assess_rootkit_indicators(&hidden_procs, &[], &vulnerable_drivers, Some(&integrity))
 }
 
 #[tauri::command]
-fn run_defender_offline_scan() -> Result<String, String> {
+async fn run_defender_offline_scan(app: AppHandle) -> Result<String, String> {
+    run_blocking(app, false, move |_state, _app| run_defender_offline_scan_impl()).await
+}
+
+fn run_defender_offline_scan_impl() -> Result<String, String> {
     core_run_defender_offline()
 }
 
@@ -984,6 +1155,7 @@ pub fn run() {
                     "quit" => {
                         let st = app.state::<AppState>();
                         st.etw.shutdown();
+                        st.integrity();
                         mark_clean_shutdown(&st.data_dir);
                         st.explicit_quit.store(true, Ordering::SeqCst);
                         app.exit(0);
@@ -996,6 +1168,18 @@ pub fn run() {
             let data_dir = st.data_dir.clone();
             let vault_dir = st.vault_dir.clone();
             let etw = Arc::clone(&st.etw);
+            // Warm the shared caches in the background so the window appears immediately.
+            let warm = app.handle().clone();
+            std::thread::spawn(move || {
+                let st = warm.state::<AppState>();
+                st.integrity();
+                let settings = SettingsStore::new(&st.data_dir)
+                    .and_then(|s| s.load())
+                    .unwrap_or_default();
+                let _ = YaraEngine::shared(&settings.yara_rule_folders);
+                let _ = MalwareHashDb::shared(Some(&st.data_dir));
+                let _ = LolDriversDb::shared(Some(&st.data_dir));
+            });
             spawn_passive_watch_loop(app.handle().clone(), data_dir, vault_dir, etw);
             Ok(())
         })
@@ -1076,6 +1260,7 @@ pub fn run() {
         } else if let RunEvent::Exit = event {
             let st = app_handle.state::<AppState>();
             st.etw.shutdown();
+            st.integrity();
             mark_clean_shutdown(&st.data_dir);
         }
     });

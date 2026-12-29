@@ -1,5 +1,6 @@
 //! Authenticode signature verification & PE Security Directory inspection.
-//! - On Windows: uses user-mode PowerShell Get-AuthenticodeSignature (WinVerifyTrust) + signer subject.
+//! - On Windows: calls WinVerifyTrust in-process (embedded and catalog signatures) + signer subject.
+//!   No child process is spawned, and results are cached per file version.
 //! - On non-Windows (and for in-memory archive PEs): parses PE Optional Header Data Directory #4
 //!   (Security Directory / WIN_CERTIFICATE) to detect embedded PKCS#7 signatures and signer CN.
 
@@ -163,7 +164,7 @@ fn extract_signer_cn(blob: &[u8]) -> Option<String> {
 }
 
 /// Verify Authenticode signature for a file on disk.
-/// On Windows uses WinVerifyTrust via user-mode Get-AuthenticodeSignature; otherwise inspects PE bytes.
+/// On Windows uses WinVerifyTrust in-process; otherwise inspects PE bytes.
 pub fn verify_authenticode(path: &Path, data: &[u8]) -> AuthenticodeInfo {
     let base = inspect_pe_signature_bytes(data);
     if base.status == SignatureStatus::NotApplicable {
@@ -172,8 +173,20 @@ pub fn verify_authenticode(path: &Path, data: &[u8]) -> AuthenticodeInfo {
 
     #[cfg(windows)]
     {
-        if let Some(win_info) = verify_windows_authenticode(path) {
-            return win_info;
+        use crate::cache::{file_stamp, TtlMap};
+        static CACHE: TtlMap<AuthenticodeInfo> =
+            TtlMap::new(std::time::Duration::from_secs(600), 4096);
+        let key = file_stamp(path).map(|(p, len, m)| format!("{:?}|{}|{:?}", p, len, m));
+        if let Some(hit) = key.as_deref().and_then(|k| CACHE.get(k)) {
+            return hit;
+        }
+        let embedded = base.status != SignatureStatus::Unsigned;
+        if let Some((code, subject)) = wintrust::verify(path, embedded) {
+            let info = info_from_status(status_name(code), subject);
+            if let Some(k) = key {
+                CACHE.put(k, info.clone());
+            }
+            return info;
         }
     }
 
@@ -181,32 +194,27 @@ pub fn verify_authenticode(path: &Path, data: &[u8]) -> AuthenticodeInfo {
     base
 }
 
-#[cfg(windows)]
-fn verify_windows_authenticode(path: &Path) -> Option<AuthenticodeInfo> {
-    use std::process::Command;
+const TRUST_E_NOSIGNATURE: u32 = 0x800B_0100;
+const TRUST_E_SUBJECT_FORM_UNKNOWN: u32 = 0x800B_0003;
+const TRUST_E_PROVIDER_UNKNOWN: u32 = 0x800B_0001;
+const TRUST_E_BAD_DIGEST: u32 = 0x8009_6010;
+const TRUST_E_EXPLICIT_DISTRUST: u32 = 0x800B_0111;
 
-    let escaped = path.to_string_lossy().replace('\'', "''");
-    let script = format!(
-        "$s = Get-AuthenticodeSignature -LiteralPath '{}'; [PSCustomObject]@{{ Status = $s.Status.ToString(); Subject = if ($s.SignerCertificate) {{ $s.SignerCertificate.Subject }} else {{ $null }} }} | ConvertTo-Json -Compress",
-        escaped
-    );
-
-    let out = Command::new("powershell")
-        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+/// Map a WinVerifyTrust HRESULT onto the names Get-AuthenticodeSignature used.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn status_name(code: u32) -> &'static str {
+    match code {
+        0 => "Valid",
+        TRUST_E_NOSIGNATURE | TRUST_E_SUBJECT_FORM_UNKNOWN | TRUST_E_PROVIDER_UNKNOWN => "NotSigned",
+        TRUST_E_BAD_DIGEST => "HashMismatch",
+        TRUST_E_EXPLICIT_DISTRUST => "NotTrusted",
+        _ => "UnknownError",
     }
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).ok()?;
-    let status_str = parsed.get("Status")?.as_str()?;
-    let subject = parsed
-        .get("Subject")
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string());
+}
 
-    let info = match status_str {
+#[cfg_attr(not(windows), allow(dead_code))]
+fn info_from_status(status_str: &str, subject: Option<String>) -> AuthenticodeInfo {
+    match status_str {
         "Valid" => AuthenticodeInfo {
             status: SignatureStatus::Trusted,
             signer: subject.clone(),
@@ -234,6 +242,183 @@ fn verify_windows_authenticode(path: &Path) -> Option<AuthenticodeInfo> {
             detail: format!("Authenticode status: {}", other),
             severity_modifier: 0,
         },
+    }
+}
+
+#[cfg(windows)]
+mod wintrust {
+    use super::TRUST_E_NOSIGNATURE;
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Security::Cryptography::Catalog::{
+        CryptCATAdminAcquireContext2, CryptCATAdminCalcHashFromFileHandle2,
+        CryptCATAdminEnumCatalogFromHash, CryptCATAdminReleaseCatalogContext,
+        CryptCATAdminReleaseContext, CryptCATCatalogInfoFromContext, CATALOG_INFO,
     };
-    Some(info)
+    use windows_sys::Win32::Security::Cryptography::{
+        CertNameToStrW, CERT_NAME_STR_REVERSE_FLAG, CERT_X500_NAME_STR, X509_ASN_ENCODING,
+    };
+    use windows_sys::Win32::Security::WinTrust::{
+        WTHelperGetProvCertFromChain, WTHelperGetProvSignerFromChain,
+        WTHelperProvDataFromStateData, WinVerifyTrust, WINTRUST_ACTION_GENERIC_VERIFY_V2,
+        WINTRUST_CATALOG_INFO, WINTRUST_DATA, WINTRUST_FILE_INFO, WTD_CHOICE_CATALOG,
+        WTD_CHOICE_FILE, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE,
+        WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+    };
+
+    type Verdict = (u32, Option<String>);
+
+    fn wide(s: &std::ffi::OsStr) -> Vec<u16> {
+        s.encode_wide().chain(Some(0)).collect()
+    }
+
+    /// Returns None when the file can't be opened, so the caller falls back to byte inspection.
+    pub fn verify(path: &Path, has_embedded: bool) -> Option<Verdict> {
+        let file = std::fs::File::open(path).ok()?;
+        let wpath = wide(path.as_os_str());
+
+        let embedded = if has_embedded {
+            let v = unsafe { verify_embedded(&wpath) };
+            if v.0 == 0 {
+                return Some(v);
+            }
+            Some(v)
+        } else {
+            None
+        };
+
+        // Many Windows binaries and drivers are signed through a system catalog instead.
+        let handle = file.as_raw_handle() as HANDLE;
+        let mut catalog_failure = None;
+        for alg in ["SHA256", "SHA1"] {
+            if let Some(v) = unsafe { verify_catalog(&wpath, handle, alg) } {
+                if v.0 == 0 {
+                    return Some(v);
+                }
+                catalog_failure.get_or_insert(v);
+            }
+        }
+        Some(embedded.or(catalog_failure).unwrap_or((TRUST_E_NOSIGNATURE, None)))
+    }
+
+    unsafe fn verify_embedded(wpath: &[u16]) -> Verdict {
+        let mut info: WINTRUST_FILE_INFO = zeroed();
+        info.cbStruct = size_of::<WINTRUST_FILE_INFO>() as u32;
+        info.pcwszFilePath = wpath.as_ptr();
+        let mut data: WINTRUST_DATA = zeroed();
+        data.dwUnionChoice = WTD_CHOICE_FILE;
+        data.Anonymous.pFile = &mut info;
+        run(&mut data)
+    }
+
+    unsafe fn verify_catalog(wpath: &[u16], handle: HANDLE, alg: &str) -> Option<Verdict> {
+        let walg = wide(std::ffi::OsStr::new(alg));
+        let mut admin: isize = 0;
+        if CryptCATAdminAcquireContext2(&mut admin, null(), walg.as_ptr(), null(), 0) == 0 {
+            return None;
+        }
+        let mut result = None;
+        let mut hash = [0u8; 64];
+        let mut len = hash.len() as u32;
+        if CryptCATAdminCalcHashFromFileHandle2(admin, handle, &mut len, hash.as_mut_ptr(), 0) != 0
+            && len > 0
+            && (len as usize) <= hash.len()
+        {
+            let cat = CryptCATAdminEnumCatalogFromHash(admin, hash.as_ptr(), len, 0, null_mut());
+            if cat != 0 {
+                let mut ci: CATALOG_INFO = zeroed();
+                ci.cbStruct = size_of::<CATALOG_INFO>() as u32;
+                if CryptCATCatalogInfoFromContext(cat, &mut ci, 0) != 0 {
+                    let tag = hex::encode_upper(&hash[..len as usize]);
+                    let wtag = wide(std::ffi::OsStr::new(&tag));
+                    let mut info: WINTRUST_CATALOG_INFO = zeroed();
+                    info.cbStruct = size_of::<WINTRUST_CATALOG_INFO>() as u32;
+                    info.pcwszCatalogFilePath = ci.wszCatalogFile.as_ptr();
+                    info.pcwszMemberTag = wtag.as_ptr();
+                    info.pcwszMemberFilePath = wpath.as_ptr();
+                    info.hMemberFile = handle;
+                    info.pbCalculatedFileHash = hash.as_mut_ptr();
+                    info.cbCalculatedFileHash = len;
+                    info.hCatAdmin = admin;
+                    let mut data: WINTRUST_DATA = zeroed();
+                    data.dwUnionChoice = WTD_CHOICE_CATALOG;
+                    data.Anonymous.pCatalog = &mut info;
+                    result = Some(run(&mut data));
+                }
+                CryptCATAdminReleaseCatalogContext(admin, cat, 0);
+            }
+        }
+        CryptCATAdminReleaseContext(admin, 0);
+        result
+    }
+
+    unsafe fn run(data: &mut WINTRUST_DATA) -> Verdict {
+        data.cbStruct = size_of::<WINTRUST_DATA>() as u32;
+        data.dwUIChoice = WTD_UI_NONE;
+        data.fdwRevocationChecks = WTD_REVOKE_NONE;
+        data.dwProvFlags = WTD_REVOCATION_CHECK_NONE;
+        data.dwStateAction = WTD_STATEACTION_VERIFY;
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let ptr = data as *mut WINTRUST_DATA as *mut c_void;
+        let code = WinVerifyTrust(INVALID_HANDLE_VALUE, &mut action, ptr) as u32;
+        let subject = signer_subject(data.hWVTStateData);
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        WinVerifyTrust(INVALID_HANDLE_VALUE, &mut action, ptr);
+        (code, subject)
+    }
+
+    unsafe fn signer_subject(state: HANDLE) -> Option<String> {
+        if state.is_null() {
+            return None;
+        }
+        let prov = WTHelperProvDataFromStateData(state);
+        if prov.is_null() {
+            return None;
+        }
+        let sgnr = WTHelperGetProvSignerFromChain(prov, 0, 0, 0);
+        if sgnr.is_null() {
+            return None;
+        }
+        let cert = WTHelperGetProvCertFromChain(sgnr, 0);
+        if cert.is_null() || (*cert).pCert.is_null() {
+            return None;
+        }
+        let info = (*(*cert).pCert).pCertInfo;
+        if info.is_null() {
+            return None;
+        }
+        let flags = CERT_X500_NAME_STR | CERT_NAME_STR_REVERSE_FLAG;
+        let name = &(*info).Subject;
+        let n = CertNameToStrW(X509_ASN_ENCODING, name, flags, null_mut(), 0);
+        if n <= 1 {
+            return None;
+        }
+        let mut buf = vec![0u16; n as usize];
+        let written = CertNameToStrW(X509_ASN_ENCODING, name, flags, buf.as_mut_ptr(), n);
+        let end = (written as usize).saturating_sub(1).min(buf.len());
+        let s = String::from_utf16_lossy(&buf[..end]);
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wintrust_codes_map_to_expected_statuses() {
+        let ok = info_from_status(status_name(0), Some("CN=Test".into()));
+        assert_eq!(ok.status, SignatureStatus::Trusted);
+        assert_eq!(ok.severity_modifier, -15);
+        assert_eq!(info_from_status(status_name(TRUST_E_NOSIGNATURE), None).status, SignatureStatus::Unsigned);
+        let bad = info_from_status(status_name(TRUST_E_BAD_DIGEST), None);
+        assert_eq!(bad.status, SignatureStatus::Invalid);
+        assert!(bad.detail.contains("HashMismatch"));
+        assert_eq!(info_from_status(status_name(0x800B_0109), None).status, SignatureStatus::Invalid);
+    }
 }

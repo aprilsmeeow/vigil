@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Skeleton } from "./Skeleton";
 import { Collapse } from "../motion";
 import {
   Play,
@@ -46,6 +47,7 @@ interface DashboardViewProps {
   defaultTargets: DefaultTargetsResponse | null;
   errorMessage: string | null;
   startupItems: StartupItem[];
+  startupLoading?: boolean;
   onRefreshStartup: () => void;
   dueSchedules: ScanSchedule[];
   onRunDueSchedule: (schedule: ScanSchedule) => void;
@@ -91,6 +93,7 @@ export function DashboardView({
   defaultTargets,
   errorMessage,
   startupItems,
+  startupLoading = false,
   onRefreshStartup,
   dueSchedules,
   onRunDueSchedule,
@@ -483,26 +486,34 @@ export function DashboardView({
           >
             <Power size={16} className="accent-cyan" />
             <span className="collapsible-title">Startup Items</span>
+            {startupLoading && startupItems.length === 0 ? (
+              <span className="badge badge-low">Checking…</span>
+            ) : (
+            <>
             <span className="badge badge-low">{startupItems.length} audited</span>
             {suspiciousStartupCount > 0 ? (
               <span className="badge badge-high">{suspiciousStartupCount} flagged</span>
             ) : (
               <span className="badge badge-clean">All clean</span>
             )}
+            </>
+            )}
             <span style={{ marginLeft: "auto", display: "inline-flex" }}>
               <ChevronDown size={16} className={startupExpanded ? "chev chev-open" : "chev"} />
             </span>
           </button>
           {startupExpanded && (
-            <button className="btn btn-secondary btn-sm" onClick={onRefreshStartup}>
-              Re-Audit
+            <button className="btn btn-secondary btn-sm" onClick={onRefreshStartup} disabled={startupLoading}>
+              {startupLoading ? "Auditing…" : "Re-Audit"}
             </button>
           )}
         </div>
 
         <Collapse open={startupExpanded}>
           <div className="resource-list" style={{ marginTop: 14 }}>
-            {startupItems.length === 0 ? (
+            {startupLoading && startupItems.length === 0 ? (
+              <Skeleton rows={4} label="Checking startup items" />
+            ) : startupItems.length === 0 ? (
               <div className="empty-inline">No startup entries found.</div>
             ) : (
               startupItems.map((item) => (

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Skeleton } from "./Skeleton";
 import {
   ChevronDown,
   Clock,
@@ -99,11 +100,11 @@ export function DetectionHistoryCard({ detection }: DetectionHistoryCardProps) {
   const [data, setData] = useState<DetectionHistory | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const load = async () => {
+  const load = async (force = false) => {
     setLoading(true);
     setError(null);
     try {
-      const res = await getDetectionHistory(detection.file_path, detection.sha256);
+      const res = await getDetectionHistory(detection.file_path, detection.sha256, force);
       setData(res);
     } catch (err) {
       setError(String(err));
@@ -144,7 +145,12 @@ export function DetectionHistoryCard({ detection }: DetectionHistoryCardProps) {
 
       <Collapse open={open}>
         <div className="history-card-body">
-          {loading && <div className="history-muted">Collecting read-only forensic history…</div>}
+          {loading && (
+            <>
+              <div className="history-muted">Collecting read-only forensic history…</div>
+              {!data && <Skeleton rows={3} label="Collecting history" />}
+            </>
+          )}
           {error && <div className="history-error">Could not load history: {error}</div>}
 
           {data && (
@@ -167,7 +173,7 @@ export function DetectionHistoryCard({ detection }: DetectionHistoryCardProps) {
                     className="btn-link"
                     onClick={(e) => {
                       e.stopPropagation();
-                      void load();
+                      void load(true);
                     }}
                     title="Refresh read-only history"
                   >

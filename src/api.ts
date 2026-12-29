@@ -1,4 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke, type InvokeArgs } from "@tauri-apps/api/core";
+import { createRequestCache } from "./requestCache";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
@@ -33,6 +34,41 @@ import type {
   RootkitAssessment,
 } from "./types";
 
+const requests = createRequestCache();
+
+const READ_COMMANDS = new Set([
+  "get_default_scan_targets",
+  "get_scan_history",
+  "get_startup_audit",
+  "list_quarantined",
+  "get_settings",
+  "get_yara_status",
+  "list_allowlist",
+  "list_schedules",
+  "get_due_schedules",
+  "get_loldrivers_status",
+  "get_malware_hashes_status",
+  "get_watch_status",
+  "get_detection_history",
+  "get_running_processes_for_file",
+  "list_pending_reboot_quarantines",
+  "get_startup_integrity",
+  "get_rootkit_assessment",
+]);
+
+const requestKey = (cmd: string, args?: InvokeArgs) => (args ? cmd + JSON.stringify(args) : cmd);
+
+function invoke<T>(cmd: string, args?: InvokeArgs): Promise<T> {
+  if (READ_COMMANDS.has(cmd)) return requests.read(requestKey(cmd, args), () => tauriInvoke<T>(cmd, args));
+  requests.invalidate();
+  return tauriInvoke<T>(cmd, args).finally(() => requests.invalidate());
+}
+
+/** Last known result of an argument-less read, used to paint a tab instantly on revisit. */
+export function peekCached<T>(cmd: string): T | undefined {
+  return requests.peek<T>(cmd);
+}
+
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
@@ -51,7 +87,16 @@ let previewSawRunning = false;
 let previewLastProgressKey = "";
 let previewAwaitingCompletion = false;
 
-async function previewFetch<T>(path: string, init?: RequestInit): Promise<T> {
+function previewFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  if (!init && path !== "/api/scan/status") return requests.read(path, () => rawPreviewFetch<T>(path));
+  if (init) {
+    requests.invalidate();
+    return rawPreviewFetch<T>(path, init).finally(() => requests.invalidate());
+  }
+  return rawPreviewFetch<T>(path);
+}
+
+async function rawPreviewFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(path, init);
   const text = await res.text();
   if (!res.ok) {
@@ -162,9 +207,9 @@ export async function getScanHistory(): Promise<ScanRecord[]> {
   return invoke<ScanRecord[]>("get_scan_history");
 }
 
-export async function getStartupAudit(): Promise<StartupItem[]> {
+export async function getStartupAudit(force = false): Promise<StartupItem[]> {
   if (!isTauriRuntime()) return previewFetch<StartupItem[]>("/api/startup");
-  return invoke<StartupItem[]>("get_startup_audit");
+  return invoke<StartupItem[]>("get_startup_audit", { force });
 }
 
 export async function quarantineThreat(params: {
@@ -489,7 +534,8 @@ export async function simulateSentryGuard(): Promise<{
 
 export async function getDetectionHistory(
   filePath: string,
-  sha256: string
+  sha256: string,
+  force = false
 ): Promise<DetectionHistory> {
   if (!isTauriRuntime()) {
     return previewFetch<DetectionHistory>(
@@ -497,7 +543,7 @@ export async function getDetectionHistory(
       previewJson({ file_path: filePath, sha256 })
     );
   }
-  return invoke<DetectionHistory>("get_detection_history", { filePath, sha256 });
+  return invoke<DetectionHistory>("get_detection_history", { filePath, sha256, force });
 }
 
 export async function getRunningProcessesForFile(

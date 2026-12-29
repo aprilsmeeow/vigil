@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { ViewSkeleton } from "./components/Skeleton";
 import {
   LayoutDashboard,
   ShieldAlert,
@@ -70,6 +71,15 @@ import { OfflineScanCard } from "./components/OfflineScanCard";
 
 type NavView = "dashboard" | "threats" | "watch" | "classification" | "scheduling" | "reports";
 
+const VIEW_TITLES: Record<NavView, string> = {
+  dashboard: "Dashboard",
+  threats: "Threats & Quarantine",
+  watch: "Sentry",
+  classification: "Classification",
+  scheduling: "Scheduling",
+  reports: "Reports",
+};
+
 export function App() {
   const [view, setView] = useState<NavView>("dashboard");
   const [scanMode, setScanMode] = useState<ScanMode>("quick");
@@ -86,7 +96,12 @@ export function App() {
   const [startupItems, setStartupItems] = useState<StartupItem[]>([]);
   const [schedules, setSchedules] = useState<ScanSchedule[]>([]);
   const [dueSchedules, setDueSchedules] = useState<ScanSchedule[]>([]);
-  const [, setActiveScheduleRunId] = useState<string | null>(null);
+  const activeScheduleRunId = useRef<string | null>(null);
+  const setActiveScheduleRunId = (id: string | null) => {
+    activeScheduleRunId.current = id;
+  };
+  const [initialLoading, setInitialLoading] = useState(true);
+  const [startupLoading, setStartupLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [drawerDetection, setDrawerDetection] = useState<Detection | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -100,20 +115,20 @@ export function App() {
   const refreshPersistence = async () => {
     try {
       void sentryController.refresh();
-      const [hist, vault, scheds, due, pendingRb, integrity] = await Promise.all([
+      // Integrity includes the Defender check, so it never holds up the rest.
+      getStartupIntegrity().then(setStartupIntegrity).catch(() => {});
+      const [hist, vault, scheds, due, pendingRb] = await Promise.all([
         getScanHistory(),
         listQuarantined(),
         listSchedules(),
         getDueSchedules(),
         listPendingRebootQuarantines().catch(() => []),
-        getStartupIntegrity().catch(() => null),
       ]);
       setHistory(hist);
       setQuarantinedItems(vault);
       setSchedules(scheds);
       setDueSchedules(due);
       setPendingRebootItems(pendingRb);
-      if (integrity) setStartupIntegrity(integrity);
       const latestVulnDrivers =
         hist[0]?.driver_audit
           ?.filter((d) => d.is_loaded && d.is_loldriver)
@@ -124,15 +139,20 @@ export function App() {
       setSelectedScanId((prev) => prev ?? hist[0]?.id ?? null);
     } catch (err) {
       setErrorMessage(String(err));
+    } finally {
+      setInitialLoading(false);
     }
   };
 
-  const refreshStartup = async () => {
+  const refreshStartup = async (force = false) => {
+    setStartupLoading(true);
     try {
-      const items = await getStartupAudit();
+      const items = await getStartupAudit(force);
       setStartupItems(items);
     } catch {
       // non-fatal
+    } finally {
+      setStartupLoading(false);
     }
   };
 
@@ -141,14 +161,16 @@ export function App() {
     void refreshPersistence();
     void refreshStartup();
 
-    let unlistenProgress: (() => void) | undefined;
-    let unlistenComplete: (() => void) | undefined;
+    let disposed = false;
+    const unlisteners: (() => void)[] = [];
+    const track = (fn: () => void) => {
+      if (disposed) fn();
+      else unlisteners.push(fn);
+    };
 
     onScanProgress((p) => {
       setProgress(p);
-    }).then((fn) => {
-      unlistenProgress = fn;
-    });
+    }).then(track);
 
     onScanComplete((record) => {
       setIsScanning(false);
@@ -157,31 +179,34 @@ export function App() {
       if (record.startup_audit && record.startup_audit.length > 0) {
         setStartupItems(record.startup_audit);
       }
-      setActiveScheduleRunId((schedId) => {
-        if (schedId) {
-          void recordScheduleRun(
-            schedId,
-            `${record.files_scanned} files scanned · ${record.threats_found} threat(s) found`
-          ).then(() => refreshPersistence());
-        }
-        return null;
-      });
-    }).then((fn) => {
-      unlistenComplete = fn;
-    });
+      const schedId = activeScheduleRunId.current;
+      activeScheduleRunId.current = null;
+      if (schedId) {
+        void recordScheduleRun(
+          schedId,
+          `${record.files_scanned} files scanned · ${record.threats_found} threat(s) found`
+        ).then(() => refreshPersistence());
+      }
+    }).then(track);
 
     return () => {
-      unlistenProgress?.();
-      unlistenComplete?.();
+      disposed = true;
+      unlisteners.forEach((fn) => fn());
     };
   }, []);
 
+  // Initial load happens in refreshPersistence; afterwards only re-check on focus,
+  // throttled, since every in-app change already refreshes Sentry state.
   useEffect(() => {
-    void sentryController.refresh();
-    const refresh = () => void sentryController.refresh();
+    let last = Date.now();
+    const refresh = () => {
+      if (Date.now() - last < 5000) return;
+      last = Date.now();
+      void sentryController.refresh();
+    };
     window.addEventListener("focus", refresh);
     return () => window.removeEventListener("focus", refresh);
-  }, [view]);
+  }, []);
 
   const activeScan = useMemo(() => {
     if (!selectedScanId) return history[0] ?? null;
@@ -497,7 +522,8 @@ export function App() {
             defaultTargets={defaultTargets}
             errorMessage={errorMessage}
             startupItems={startupItems}
-            onRefreshStartup={refreshStartup}
+            startupLoading={startupLoading}
+            onRefreshStartup={() => void refreshStartup(true)}
             dueSchedules={dueSchedules}
             onRunDueSchedule={handleRunScheduleNow}
             onDismissDue={(id) => setDueSchedules((prev) => prev.filter((d) => d.id !== id))}
@@ -506,6 +532,10 @@ export function App() {
           />
         )}
 
+        {initialLoading && view !== "dashboard" && view !== "watch" ? (
+          <ViewSkeleton title={VIEW_TITLES[view]} />
+        ) : (
+        <>
         {view === "threats" && (
           <ThreatsView
             activeScan={activeScan}
@@ -552,6 +582,8 @@ export function App() {
 
         {view === "reports" && (
           <ReportsView history={history} onInspectScan={handleSelectScan} />
+        )}
+        </>
         )}
         </div>
       </main>

@@ -314,6 +314,13 @@ pub fn snapshot_processes(sandbox_root: Option<&Path>) -> Vec<ProcInfo> {
     }
 }
 
+/// Read-only process list for quick lookups. Anti-cheat and protected game processes
+/// are listed by name only and are never opened.
+#[cfg(windows)]
+pub fn snapshot_processes_light() -> Vec<ProcInfo> {
+    windows_snapshot::list_processes_filtered(true)
+}
+
 #[cfg(windows)]
 mod windows_snapshot {
     use super::ProcInfo;
@@ -347,6 +354,10 @@ mod windows_snapshot {
     }
 
     pub fn list_processes() -> Vec<ProcInfo> {
+        list_processes_filtered(false)
+    }
+
+    pub fn list_processes_filtered(skip_protected: bool) -> Vec<ProcInfo> {
         let mut out = Vec::new();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -366,7 +377,11 @@ mod windows_snapshot {
                     command_line: None,
                     started_at: None,
                 };
-                if pid > 4 {
+                let skip = skip_protected
+                    && crate::memory::should_skip_process(&info.name, pid, u32::MAX, &[], true, false)
+                        .map(|r| r.starts_with("Anti-cheat"))
+                        .unwrap_or(false);
+                if pid > 4 && !skip {
                     let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
                     if !h.is_null() {
                         let mut buf = [0u16; 1024];
@@ -1479,7 +1494,7 @@ mod lineage_tests {
     }
 
     fn set_mtime(p: &Path, stamp: &str) {
-        let ok = std::process::Command::new("touch")
+        let ok = crate::proc::hidden_command("touch")
             .args(["-t", stamp])
             .arg(p)
             .status()

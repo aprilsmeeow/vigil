@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use crate::proc::hidden_command;
 use uuid::Uuid;
 
 const BUNDLED_LOLDRIVERS_JSON: &str = include_str!("../data/loldrivers.json");
@@ -50,6 +50,14 @@ pub struct LolDriversDb {
 }
 
 impl LolDriversDb {
+    /// Shared, process-wide instance. Rebuilt only when the on-disk cache file changes.
+    pub fn shared(data_dir: Option<&Path>) -> std::sync::Arc<Self> {
+        use crate::cache::{file_stamp, FileStamp, KeyedCache};
+        static CACHE: KeyedCache<Option<FileStamp>, LolDriversDb> = KeyedCache::new();
+        let key = data_dir.and_then(|d| file_stamp(&d.join(LOLDRIVERS_CACHE_FILE)));
+        CACHE.get_or_load(key, || Self::load(data_dir))
+    }
+
     pub fn load(data_dir: Option<&Path>) -> Self {
         if let Some(dir) = data_dir {
             let cache_path = dir.join(LOLDRIVERS_CACHE_FILE);
@@ -108,7 +116,7 @@ impl LolDriversDb {
 
 /// Manual user-triggered update from https://www.loldrivers.io/api/drivers.json (never runs automatically).
 pub fn update_loldrivers_from_network(data_dir: &Path) -> Result<LolDriversStatus, String> {
-    let out = Command::new("curl")
+    let out = hidden_command("curl")
         .args([
             "-sS",
             "--max-time",
@@ -399,7 +407,7 @@ pub fn run_driver_audit(
     data_dir: Option<&Path>,
     sandbox_root: Option<&Path>,
 ) -> (Vec<DriverAuditItem>, Vec<Detection>) {
-    let db = LolDriversDb::load(data_dir);
+    let db = LolDriversDb::shared(data_dir);
     let raw_entries = collect_driver_entries(sandbox_root);
     let items: Vec<DriverAuditItem> = raw_entries
         .into_iter()

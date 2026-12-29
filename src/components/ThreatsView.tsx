@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { Skeleton } from "./Skeleton";
 import { createPortal } from "react-dom";
 import { Collapse, DUR, prefersReducedMotion, usePresence, useRetained } from "../motion";
 import {
@@ -809,8 +810,9 @@ export function ThreatsView({
             </p>
 
             {stopLoading ? (
-              <div className="history-muted" style={{ margin: "12px 0" }}>
-                Checking running processes for this file…
+              <div style={{ margin: "12px 0" }}>
+                <div className="history-muted">Checking running processes for this file…</div>
+                <Skeleton rows={2} label="Checking running processes" />
               </div>
             ) : stopProcs.length === 0 ? (
               <div className="history-info-note" style={{ margin: "12px 0" }}>

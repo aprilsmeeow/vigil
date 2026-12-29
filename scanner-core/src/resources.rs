@@ -308,8 +308,6 @@ fn inspect_windows_user_mode(
     is_currently_running: &mut bool,
     has_accessed: &mut Vec<ObservedResourceAccess>,
 ) {
-    use std::process::Command;
-
     // 1. Check NTFS Zone.Identifier Alternate Data Stream (Mark-of-the-Web)
     let ads_path = format!("{}:Zone.Identifier", file_path.to_string_lossy());
     if let Ok(ads_content) = fs::read_to_string(&ads_path) {
@@ -335,31 +333,32 @@ fn inspect_windows_user_mode(
 
     // 2. Check if an executable with this exact path is currently running (user-mode query)
     if let Some(fname) = file_path.file_name().and_then(|n| n.to_str()) {
-        if let Ok(output) = Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "Get-Process | Where-Object {{ $_.Path -eq '{}' }} | Select-Object -First 3 Id,ProcessName,StartTime | ConvertTo-Json -Compress",
-                    file_path.to_string_lossy().replace('\'', "''")
+        let wanted = file_path.to_string_lossy().replace('/', "\\");
+        let running: Vec<serde_json::Value> = crate::lineage::snapshot_processes_light()
+            .into_iter()
+            .filter(|p| {
+                p.image_path
+                    .as_deref()
+                    .map(|img| img.eq_ignore_ascii_case(&wanted))
+                    .unwrap_or(false)
+            })
+            .take(3)
+            .map(|p| {
+                serde_json::json!({ "Id": p.pid, "ProcessName": p.name, "StartTime": p.started_at })
+            })
+            .collect();
+        if !running.is_empty() {
+            *is_currently_running = true;
+            has_accessed.push(ObservedResourceAccess {
+                category: "Active Process".to_string(),
+                resource: format!("Running process: {}", fname),
+                observed_at: Some(Utc::now().to_rfc3339()),
+                source: "Windows User-Mode Process Query".to_string(),
+                detail: format!(
+                    "Live process instance observed: {}",
+                    serde_json::Value::Array(running)
                 ),
-            ])
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if !stdout.is_empty() && stdout != "null" {
-                    *is_currently_running = true;
-                    has_accessed.push(ObservedResourceAccess {
-                        category: "Active Process".to_string(),
-                        resource: format!("Running process: {}", fname),
-                        observed_at: Some(Utc::now().to_rfc3339()),
-                        source: "Windows User-Mode Process Query".to_string(),
-                        detail: format!("Live process instance observed: {}", stdout),
-                    });
-                }
-            }
+            });
         }
 
         // 3. Check readable Windows Prefetch directory (if accessible without elevation)

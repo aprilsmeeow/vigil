@@ -100,12 +100,51 @@ impl YaraEngine {
         engine
     }
 
+    /// Shared engine for repeated use. Bundled rules are parsed once per process; the
+    /// combined engine is rebuilt only when user folders or their rule files change.
+    pub fn shared(folders: &[String]) -> std::sync::Arc<Self> {
+        use crate::cache::{file_stamp, FileStamp, KeyedCache};
+        type Key = (Vec<(String, bool)>, Vec<FileStamp>);
+        static CACHE: KeyedCache<Key, YaraEngine> = KeyedCache::new();
+        let mut key: Key = (Vec::new(), Vec::new());
+        for folder in folders {
+            let root = PathBuf::from(folder);
+            let exists = root.exists();
+            key.0.push((folder.clone(), exists));
+            if !exists {
+                continue;
+            }
+            for entry in WalkDir::new(&root).max_depth(4).into_iter().flatten() {
+                let is_rule = entry
+                    .path()
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| matches!(e.to_ascii_lowercase().as_str(), "yar" | "yara"))
+                    .unwrap_or(false);
+                if is_rule && entry.file_type().is_file() {
+                    if let Some(stamp) = file_stamp(entry.path()) {
+                        key.1.push(stamp);
+                    }
+                }
+            }
+        }
+        CACHE.get_or_load(key, || Self::load_with_bundled(folders))
+    }
+
     /// Load Vigil's bundled cheat-harm + GPL-3.0-compatible community YARA rules PLUS user folders.
     pub fn load_with_bundled(folders: &[String]) -> Self {
+        static BUNDLED: std::sync::OnceLock<YaraEngine> = std::sync::OnceLock::new();
+        let mut engine = BUNDLED.get_or_init(Self::parse_bundled).clone();
+        engine.folders = folders.to_vec();
+        engine.append_user_folders(folders);
+        engine
+    }
+
+    fn parse_bundled() -> Self {
         let mut engine = YaraEngine {
             rules: Vec::new(),
             errors: Vec::new(),
-            folders: folders.to_vec(),
+            folders: Vec::new(),
             bundled_rule_count: 0,
             user_rule_count: 0,
             skipped_bundled_count: 0,
@@ -124,8 +163,6 @@ impl YaraEngine {
         engine.bundled_rule_count += comm_rules.len();
         engine.skipped_bundled_count += comm_skipped;
         engine.rules.append(&mut comm_rules);
-
-        engine.append_user_folders(folders);
         engine
     }
 

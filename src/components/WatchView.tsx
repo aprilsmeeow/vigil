@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { Skeleton } from "./Skeleton";
+import { peekCached } from "../api";
 import {
   Eye,
   Plus,
@@ -117,10 +119,12 @@ function SectionHead({
 }
 
 export function WatchView({ onChanged, onWatchToast }: WatchViewProps) {
-  const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
-  const [watchStatus, setWatchStatus] = useState<WatchStatus | null>(null);
+  // Paint instantly from the last known values on revisit, then revalidate.
+  const [settings, setSettings] = useState<AppSettings>(() => peekCached<AppSettings>("get_settings") ?? DEFAULT_SETTINGS);
+  const [watchStatus, setWatchStatus] = useState<WatchStatus | null>(() => peekCached<WatchStatus>("get_watch_status") ?? null);
   const sentry = useSentry();
-  const [allowlist, setAllowlist] = useState<AllowlistEntry[]>([]);
+  const [allowlist, setAllowlist] = useState<AllowlistEntry[]>(() => peekCached<AllowlistEntry[]>("list_allowlist") ?? []);
+  const [loading, setLoading] = useState(() => peekCached("get_watch_status") === undefined);
   const [newWatchFolder, setNewWatchFolder] = useState("");
   const [expandedProfile, setExpandedProfile] = useState<Record<string, boolean>>({});
   const [profilePathDraft, setProfilePathDraft] = useState<Record<string, string>>({});
@@ -140,6 +144,8 @@ export function WatchView({ onChanged, onWatchToast }: WatchViewProps) {
       setWatchStatus(w);
     } catch (e) {
       setNotice("Failed to load Sentry settings: " + String(e));
+    } finally {
+      setLoading(false);
     }
   };
 
@@ -230,6 +236,12 @@ export function WatchView({ onChanged, onWatchToast }: WatchViewProps) {
         </div>
       )}
 
+      {loading ? (
+        <section className="card">
+          <Skeleton rows={5} label="Loading Sentry settings" />
+        </section>
+      ) : (
+      <>
       {(() => {
         const etw = watchStatus?.etw_status;
         const st = sentry.active ? etw?.state ?? "stopped" : "stopped";
@@ -898,6 +910,8 @@ export function WatchView({ onChanged, onWatchToast }: WatchViewProps) {
             </div>
           </Collapse>
         </section>
+      )}
+      </>
       )}
     </div>
   );

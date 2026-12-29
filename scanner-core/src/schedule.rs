@@ -231,7 +231,7 @@ impl ScheduleStore {
 fn register_windows_task(schedule: &ScanSchedule) -> Result<(), ScheduleError> {
     #[cfg(windows)]
     {
-        use std::process::Command;
+        use crate::proc::hidden_command;
         let exe = std::env::current_exe()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|_| "Vigil.exe".to_string());
@@ -263,7 +263,7 @@ fn register_windows_task(schedule: &ScanSchedule) -> Result<(), ScheduleError> {
             args.push(schedule.day_of_month.unwrap_or(1).clamp(1, 28).to_string());
         }
 
-        let out = Command::new("schtasks").args(&args).output()?;
+        let out = hidden_command("schtasks").args(&args).output()?;
         if !out.status.success() {
             return Err(ScheduleError::TaskScheduler(
                 String::from_utf8_lossy(&out.stderr).trim().to_string(),
@@ -281,8 +281,8 @@ fn register_windows_task(schedule: &ScanSchedule) -> Result<(), ScheduleError> {
 fn unregister_windows_task(schedule: &ScanSchedule) -> Result<(), ScheduleError> {
     #[cfg(windows)]
     {
-        use std::process::Command;
-        let _ = Command::new("schtasks")
+        use crate::proc::hidden_command;
+        let _ = hidden_command("schtasks")
             .args(["/Delete", "/F", "/TN", &schedule.task_name])
             .output();
         Ok(())
