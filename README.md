@@ -5,7 +5,7 @@
 
   <p>A clean, lightweight malware scanner for Windows 11, with every action under your control.</p>
 
-  <p>Version 1.0.0</p>
+  <p>Version 1.1.0</p>
 </div>
 
 Vigil is built with Rust, Tauri v2, React, and TypeScript. It scans on demand by default. It installs no kernel driver and no background service, and it does not block installs or downloads or intercept network traffic.
@@ -16,10 +16,12 @@ Vigil is built with Rust, Tauri v2, React, and TypeScript. It scans on demand by
 - **Explained severity.** Each detection's severity is based on signature confidence, behavior, file location, and digital signature, with the reasoning shown.
 - **Classification.** Detections are labeled Malicious, Cheat Loader, or Obfuscated/Packed (such as Themida), each with a confidence level.
 - **Family Tree.** See the processes a detection launched, the files it dropped, copies of itself, embedded payloads, and related startup entries.
-- **Reversible quarantine.** Vigil never deletes files. Removing a detection moves it to quarantine, and you can restore a single file or an entire family with integrity checks.
+- **History & Path history.** Read-only per-detection timeline from Windows Prefetch, Amcache, ShimCache, Event Logs, shortcuts, and sensitive-file access correlation, plus a path journey from the NTFS USN change journal, download origin (Zone.Identifier), and Volume Shadow Copies.
+- **Reversible quarantine.** Vigil never deletes files. Removing a detection moves it to quarantine, and you can restore a single file or an entire family with integrity checks. Use **Stop & Quarantine** for running threats (protected system, PPL, and anti-cheat processes are never terminated) or **Quarantine on Reboot** for locked files.
 - **Deep checks.** Full and Custom scans can inspect memory for injected code, audit drivers against known vulnerable drivers, and review startup entries.
 - **Optional Sentry.** Off by default, Sentry watches files you marked safe and new downloads, and sends quiet notifications. Turn on **Guard Everything** to also watch for suspicious access to private data, remote-access tools, keylogging, and screen capture. Sentry only alerts unless you enable auto-quarantine.
 - **Scheduling and reports.** Schedule daily, weekly, or monthly scans, review your scan history, and export reports as HTML or PDF.
+- **Tamper alert & Offline scan guidance.** Verifies Vigil's own files at startup with a Credential Manager-keyed HMAC, alerts on unexpected previous shutdowns, checks for rootkit cross-view indicators, and guides you through Microsoft Defender Offline when needed.
 - **Online hash lookup.** Optionally look up a file's hash on [VirusTotal](https://www.virustotal.com/) or [MalwareBazaar](https://bazaar.abuse.ch/) using your own free API key.
 
 ## Privacy
