@@ -52,6 +52,12 @@ The installer is created in `target/release/bundle/`. To run the app during deve
 
 **Sentry needs admin for behavior monitoring.** Enable Sentry, then use **Relaunch as Admin** in the Sentry tab to monitor behavior or use Guard Everything.
 
+API keys are optional. If you add a VirusTotal or MalwareBazaar key, Vigil keeps it in Windows Credential Manager instead of a plain settings file.
+
+## Windows SmartScreen warning
+
+Vigil isn't code-signed yet. It's a small personal project, and code-signing certificates cost money, so signing will come later if the project grows. Because of that, Windows SmartScreen may show "Windows protected your PC" the first time you run it. Click **More info**, then **Run anyway**. You can verify your download against the SHA-256 checksums in the release, and the full source is available to review and build yourself.
+
 ## Project structure
 
 - `src/` and `public/`: the React and TypeScript interface and its assets
