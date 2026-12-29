@@ -405,6 +405,31 @@ pub fn build_safe_file_drift_detection(
     }
 }
 
+fn same_path(a: Option<&str>, b: Option<&str>) -> bool {
+    a.unwrap_or("").eq_ignore_ascii_case(b.unwrap_or(""))
+}
+
+fn was_allow_and_watch(e: &AllowlistEntry) -> bool {
+    e.reason == "Allowed & watched via one-click cheat protection"
+}
+
+fn watch_profile(
+    path: Option<&str>,
+    file_name: &str,
+    games: &[String],
+    learning_minutes: i64,
+) -> crate::models::BehaviorProfile {
+    let primary_game = games.first().map(|s| s.as_str());
+    let mut profile = default_behavior_profile(path, file_name, primary_game);
+    for extra in games.iter().skip(1) {
+        if !profile.allowed_paths.iter().any(|p| p.eq_ignore_ascii_case(extra)) {
+            profile.allowed_paths.push(extra.clone());
+        }
+    }
+    enable_learning_window(&mut profile, learning_minutes.max(5) as u32);
+    profile
+}
+
 pub struct AllowlistStore {
     path: PathBuf,
 }
@@ -485,6 +510,8 @@ impl AllowlistStore {
             last_diffs: vec![],
             behavior_profile: Some(default_prof),
             timeline: vec![initial_snap],
+            watched: false,
+            match_any_path: false,
         };
         entries.insert(0, entry.clone());
         self.write_all(&entries)?;
@@ -492,11 +519,11 @@ impl AllowlistStore {
     }
 
 
-    /// One-click "Allow & watch": adds a cheat/file to the allowlist with baseline,
+    /// One-click "Mark safe": allowlists the file with a baseline,
     /// configures its allowed scope (own folder + auto-detected game folders + Temp),
-    /// and starts a Sentry learning window so Vigil alerts only on sensitive-data access
-    /// or unusual outbound network activity.
-    pub fn allow_and_watch(
+    /// and starts a Sentry learning window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_safe(
         &self,
         sha256: &str,
         path: Option<&str>,
@@ -507,29 +534,214 @@ impl AllowlistStore {
         sandbox_root: Option<&Path>,
         learning_minutes: i64,
     ) -> Result<AllowlistEntry, AllowlistError> {
-        let _ = (yara, startup_items);
-        let mut entry = self.add(
-            sha256.to_string(),
-            path.map(|s| s.to_string()),
-            file_name.to_string(),
-            reason.to_string(),
-        )?;
-        let detected_games = crate::behavior::detect_game_folders(sandbox_root);
-        let primary_game = detected_games.first().map(|s| s.as_str());
-        let mut profile = default_behavior_profile(path, file_name, primary_game);
-        for extra_gf in detected_games.iter().skip(1) {
-            if !profile
-                .allowed_paths
-                .iter()
-                .any(|p| p.eq_ignore_ascii_case(extra_gf))
-            {
-                profile.allowed_paths.push(extra_gf.clone());
+        let path = path.map(|p| p.to_string());
+        let existing = self.list()?.into_iter().find(|e| {
+            e.sha256.eq_ignore_ascii_case(sha256) && same_path(e.path.as_deref(), path.as_deref())
+        });
+        let entry_id = if let Some(e) = existing {
+            if e.watched {
+                return Ok(e);
             }
+            e.id
+        } else {
+            self.add_with_baseline(
+                sha256.to_string(),
+                path.clone(),
+                file_name.to_string(),
+                reason.to_string(),
+                None,
+                &[],
+            )?.id
+        };
+        let _ = (yara, startup_items);
+        let games = crate::behavior::detect_game_folders(sandbox_root);
+        let mut entries = self.list()?;
+        let entry = entries
+            .iter_mut()
+            .find(|e| e.id == entry_id)
+            .ok_or_else(|| AllowlistError::NotFound(entry_id.clone()))?;
+        entry.behavior_profile = Some(watch_profile(
+            entry.path.as_deref(),
+            &entry.file_name,
+            &games,
+            learning_minutes,
+        ));
+        entry.watched = true;
+        let result = entry.clone();
+        self.write_all(&entries)?;
+        Ok(result)
+    }
+
+    /// Upgrade allowlist.json in place. The stored format remains a JSON array, and
+    /// new fields are optional, so older data still loads. Idempotent.
+    /// Returns the number of legacy entries converted.
+    pub fn migrate_to_watched(&self) -> Result<usize, AllowlistError> {
+        let mut entries = self.list()?;
+        let legacy_count = entries.iter().filter(|e| !e.watched).count();
+        if legacy_count == 0 {
+            return Ok(0);
         }
-        enable_learning_window(&mut profile, learning_minutes.max(5) as u32);
-        entry.behavior_profile = Some(profile.clone());
-        let _ = self.update_behavior_profile(&entry.id, profile)?;
-        Ok(entry)
+        let dir = self.path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+
+        #[derive(serde::Deserialize)]
+        struct HistScan {
+            #[serde(default)]
+            detections: Vec<HistDetection>,
+        }
+        #[derive(serde::Deserialize)]
+        struct HistDetection {
+            #[serde(default)]
+            sha256: String,
+            #[serde(default)]
+            file_path: String,
+            #[serde(default)]
+            file_name: String,
+            #[serde(default)]
+            archive_path: Option<String>,
+        }
+
+        let needs_history = entries
+            .iter()
+            .any(|e| !e.watched && e.path.as_deref().unwrap_or("").is_empty());
+        let history: Vec<HistScan> = if needs_history {
+            let hp = dir.join("scan_history.json");
+            match fs::read_to_string(&hp) {
+                Ok(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw)?,
+                _ => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+
+        let games = crate::behavior::detect_game_folders(None);
+        for entry in entries.iter_mut().filter(|e| !e.watched) {
+            let previously_watched = was_allow_and_watch(entry);
+            if entry.path.as_deref().unwrap_or("").is_empty() {
+                // Older Mark safe entries stored only the hash by default.
+                let mut candidates: Vec<&HistDetection> = history
+                    .iter()
+                    .flat_map(|r| r.detections.iter())
+                    .filter(|d| d.sha256.eq_ignore_ascii_case(&entry.sha256) && !d.file_path.is_empty())
+                    .collect();
+                // history is newest first; prefer real files over archive members.
+                candidates.sort_by_key(|d| {
+                    (
+                        d.archive_path.is_some() || !Path::new(&d.file_path).is_file(),
+                        !d.file_name.eq_ignore_ascii_case(&entry.file_name),
+                    )
+                });
+                entry.match_any_path = true;
+                entry.path = candidates.first().map(|d| d.file_path.clone());
+            }
+            if entry.baseline.is_none() {
+                if let Some(p) = entry.path.as_deref().map(Path::new).filter(|p| p.is_file()) {
+                    if let Some(mut base) = capture_baseline(p, None, &[]) {
+                        // Never silently trust contents that differ from what the user approved.
+                        base.sha256 = entry.sha256.to_ascii_lowercase();
+                        entry.baseline = Some(base);
+                    }
+                }
+            }
+
+            if !previously_watched || entry.behavior_profile.is_none() {
+                let wanted = watch_profile(entry.path.as_deref(), &entry.file_name, &games, 15);
+                match entry.behavior_profile.as_mut() {
+                    Some(prof) => {
+                        // Keep the user's existing profile; only add a recovered file's folder.
+                        if entry.match_any_path {
+                            if let Some(parent) = entry.path.as_deref().and_then(|p| p.rsplit_once(['/', char::from(92)]).map(|x| x.0.to_string())) {
+                                if !parent.is_empty()
+                                    && !prof.allowed_paths.iter().any(|x| x.eq_ignore_ascii_case(&parent))
+                                {
+                                    prof.allowed_paths.insert(0, parent);
+                                }
+                            }
+                        }
+                        if prof.learning_until.is_none() {
+                            prof.learning_until = wanted.learning_until;
+                        }
+                    }
+                    None => entry.behavior_profile = Some(wanted),
+                }
+                entry.timeline.insert(
+                    0,
+                    SafeFileSnapshot {
+                        scanned_at: Utc::now().to_rfc3339(),
+                        status: if entry.changed_since_baseline { "changed" } else { "unchanged" }.to_string(),
+                        summary: "Marked safe file is now watched by Sentry".to_string(),
+                        diffs: vec![],
+                    },
+                );
+                entry.timeline.truncate(50);
+            }
+            entry.watched = true;
+        }
+
+        // The same file could previously exist in both forms. Keep one combined entry.
+        let mut merged: Vec<AllowlistEntry> = Vec::new();
+        for entry in entries {
+            let found = merged.iter_mut().find(|m| {
+                m.sha256.eq_ignore_ascii_case(&entry.sha256)
+                    && (same_path(m.path.as_deref(), entry.path.as_deref())
+                        || m.path.as_deref().unwrap_or("").is_empty()
+                        || entry.path.as_deref().unwrap_or("").is_empty())
+            });
+            let Some(m) = found else {
+                merged.push(entry);
+                continue;
+            };
+            // Prefer an existing path-specific entry as the surviving record.
+            let (keep, other) = if was_allow_and_watch(&entry) && !was_allow_and_watch(m)
+                || (m.path.is_none() && entry.path.is_some())
+            {
+                (entry, m.clone())
+            } else {
+                (m.clone(), entry)
+            };
+            let mut keep = keep;
+            keep.match_any_path = keep.match_any_path || other.match_any_path;
+            if keep.baseline.is_none() {
+                keep.baseline = other.baseline;
+            }
+            if other.changed_since_baseline && !keep.changed_since_baseline {
+                keep.changed_since_baseline = true;
+                keep.last_diffs = other.last_diffs;
+            }
+            match (keep.behavior_profile.as_mut(), other.behavior_profile) {
+                (Some(k), Some(o)) => {
+                    for p in o.allowed_paths {
+                        if !k.allowed_paths.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                            k.allowed_paths.push(p);
+                        }
+                    }
+                    for p in o.learned_paths {
+                        if !k.learned_paths.iter().any(|x| x.eq_ignore_ascii_case(&p)) {
+                            k.learned_paths.push(p);
+                        }
+                    }
+                }
+                (None, o) => keep.behavior_profile = o,
+                _ => {}
+            }
+            *m = keep;
+        }
+
+        let backup = self.path.with_extension("json.pre-1.2.7.bak");
+        if !backup.exists() {
+            fs::copy(&self.path, &backup)?;
+        }
+        self.write_all(&merged)?;
+        Ok(legacy_count)
+    }
+
+    /// Startup migration. Keeps the user's global Sentry setting unchanged.
+    pub fn migrate_app_data(data_dir: &Path) -> Result<usize, String> {
+        if !data_dir.join(ALLOWLIST_FILE).exists() {
+            return Ok(0);
+        }
+        let _w = crate::scan_control::write_lock("allowlist migration");
+        let store = Self::new(data_dir).map_err(|e| e.to_string())?;
+        store.migrate_to_watched().map_err(|e| e.to_string())
     }
 
     pub fn update_behavior_profile(
@@ -743,6 +955,9 @@ impl AllowlistStore {
             if !hash_matches {
                 return false;
             }
+            if e.match_any_path {
+                return true;
+            }
             match &e.path {
                 Some(p) if !p.is_empty() => p.eq_ignore_ascii_case(file_path),
                 _ => true,
@@ -756,5 +971,139 @@ impl AllowlistStore {
         fs::write(&tmp, json)?;
         fs::rename(tmp, &self.path)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod unified_safe_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn migrates_legacy_safe_files_and_preserves_existing_watched_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+
+        let legacy = dir.path().join("legacy.exe");
+        let watched = dir.path().join("watched.exe");
+        let changed = dir.path().join("changed.exe");
+        fs::write(&legacy, b"legacy harmless").unwrap();
+        fs::write(&watched, b"watched harmless").unwrap();
+        fs::write(&changed, b"changed since approved").unwrap();
+        let lp = legacy.to_string_lossy().to_string();
+        let wp = watched.to_string_lossy().to_string();
+        let cp = changed.to_string_lossy().to_string();
+
+        let store = AllowlistStore::new(&data).unwrap();
+        let w = store
+            .mark_safe(&sha256_hex(b"watched harmless"), Some(&wp), "watched.exe",
+                "Allowed & watched via one-click cheat protection", None, &[], None, 15)
+            .unwrap();
+        let mut profile = w.behavior_profile.clone().unwrap();
+        profile.allowed_paths = vec!["C:\\Custom".to_string()];
+        profile.learned_paths = vec!["C:\\Learned".to_string()];
+        let w = store.update_behavior_profile(&w.id, profile).unwrap();
+
+        let mut wjson = serde_json::to_value(&w).unwrap();
+        wjson.as_object_mut().unwrap().remove("watched");
+
+        let lh = sha256_hex(b"legacy harmless");
+        let approved_changed = sha256_hex(b"original approved");
+        let legacy_data = json!([
+            {
+                "id": "legacy", "sha256": lh, "path": null, "file_name": "legacy.exe",
+                "reason": "Marked safe by user", "added_at": "2026-01-01T00:00:00Z"
+            },
+            wjson.clone(),
+            {
+                "id": "duplicate", "sha256": w.sha256, "path": wp, "file_name": "watched.exe",
+                "reason": "Marked safe by user", "added_at": "2026-01-01T00:00:00Z"
+            },
+            {
+                "id": "changed", "sha256": approved_changed, "path": null, "file_name": "changed.exe",
+                "reason": "Marked safe by user", "added_at": "2026-01-01T00:00:00Z"
+            },
+            {
+                "id": "unknown", "sha256": "ab".repeat(32), "path": null, "file_name": "unknown.exe",
+                "reason": "Marked safe by user", "added_at": "2026-01-01T00:00:00Z"
+            }
+        ]);
+        let original = serde_json::to_string_pretty(&legacy_data).unwrap();
+        fs::write(data.join(ALLOWLIST_FILE), &original).unwrap();
+        fs::write(
+            data.join("scan_history.json"),
+            json!([{
+                "id": "scan",
+                "detections": [
+                    {"sha256": lh, "file_path": lp, "file_name": "legacy.exe"},
+                    {"sha256": approved_changed, "file_path": cp, "file_name": "changed.exe"}
+                ]
+            }]).to_string(),
+        ).unwrap();
+
+        assert_eq!(AllowlistStore::migrate_app_data(&data).unwrap(), 5);
+        let entries = store.list().unwrap();
+        assert_eq!(entries.len(), 4);
+        assert!(entries.iter().all(|e| e.watched && e.behavior_profile.is_some()));
+
+        let l = entries.iter().find(|e| e.id == "legacy").unwrap();
+        assert_eq!(l.path.as_deref(), Some(lp.as_str()));
+        assert_eq!(l.baseline.as_ref().unwrap().sha256, lh);
+        assert!(l.behavior_profile.as_ref().unwrap().learning_until.is_some());
+        // The older hash-wide rule still applies to copies of the same content.
+        assert!(AllowlistStore::is_allowlisted(&entries, &lh, "/another/copy.exe"));
+
+        let kept = entries.iter().find(|e| e.id == w.id).unwrap();
+        assert_eq!(
+            serde_json::to_value(&kept.baseline).unwrap(),
+            serde_json::to_value(&w.baseline).unwrap()
+        );
+        let kp = kept.behavior_profile.as_ref().unwrap();
+        assert!(kp.allowed_paths.contains(&"C:\\Custom".to_string()));
+        assert!(kp.learned_paths.contains(&"C:\\Learned".to_string()));
+
+        let unknown = entries.iter().find(|e| e.id == "unknown").unwrap();
+        assert!(unknown.path.is_none());
+
+        let drifts = store.recheck_all(None, &[], &[]).unwrap();
+        assert!(drifts.iter().any(|d| d.file_path == cp));
+
+        assert_eq!(
+            fs::read_to_string(data.join("allowlist.json.pre-1.2.7.bak")).unwrap(),
+            original
+        );
+
+        let before = serde_json::to_value(store.list().unwrap()).unwrap();
+        assert_eq!(AllowlistStore::migrate_app_data(&data).unwrap(), 0);
+        assert_eq!(serde_json::to_value(store.list().unwrap()).unwrap(), before);
+
+        fs::write(&legacy, b"tampered legacy").unwrap();
+        let alerts = crate::watch::handle_watched_file_event(&legacy, &data, None);
+        assert!(alerts.iter().any(|d| d.file_path == lp));
+
+        assert!(store.remove("legacy").unwrap());
+        assert!(!store.list().unwrap().iter().any(|e| e.id == "legacy"));
+        assert_eq!(AllowlistStore::migrate_app_data(&data).unwrap(), 0);
+        assert!(!store.list().unwrap().iter().any(|e| e.id == "legacy"));
+    }
+
+    #[test]
+    fn repeated_mark_safe_keeps_one_entry_and_its_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("app.exe");
+        fs::write(&file, b"harmless").unwrap();
+        let path = file.to_string_lossy().to_string();
+        let hash = sha256_hex(b"harmless");
+        let store = AllowlistStore::new(dir.path().join("data")).unwrap();
+        let first = store.mark_safe(&hash, Some(&path), "app.exe", "Marked safe by user", None, &[], None, 15).unwrap();
+        let mut p = first.behavior_profile.clone().unwrap();
+        p.allowed_paths.clear();
+        store.update_behavior_profile(&first.id, p).unwrap();
+        let second = store.mark_safe(&hash, Some(&path), "app.exe", "Marked safe by user", None, &[], None, 15).unwrap();
+        assert_eq!(first.id, second.id);
+        assert!(second.watched);
+        assert!(second.behavior_profile.unwrap().allowed_paths.is_empty());
+        assert_eq!(store.list().unwrap().len(), 1);
     }
 }

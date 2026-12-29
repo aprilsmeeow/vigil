@@ -115,7 +115,7 @@ export function VerdictIcon({
   }
 }
 
-/** One-click Allow & watch icon: shield with calm eye inside. */
+/** One-click Mark safe icon: shield with calm eye inside. */
 export function AllowWatchIcon({ size = 14, className }: IconProps) {
   return (
     <svg

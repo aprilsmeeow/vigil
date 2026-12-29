@@ -822,7 +822,7 @@ pub fn analyze_in_context(path: &Path, location: &Path, data: &[u8], yara: Optio
                 (Some(fam), cheat_indicators, desc, ThreatVerdict::Suspicious, vlabel)
             } else {
                 let desc = format!(
-                    "Plain cheat / game loader ({}) with no harmful traits detected. Safe to Allow & watch with Sentry.",
+                    "Plain cheat / game loader ({}) with no harmful traits detected. Safe to Mark safe and watch with Sentry.",
                     fam
                 );
                 (

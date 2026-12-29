@@ -789,6 +789,12 @@ pub struct AllowlistEntry {
     pub timeline: Vec<SafeFileSnapshot>,
     #[serde(default)]
     pub behavior_profile: Option<BehaviorProfile>,
+    /// Unified Mark safe: the file is allowlisted and watched by Sentry.
+    #[serde(default)]
+    pub watched: bool,
+    /// Preserves the scope of older Mark safe entries that trusted a hash anywhere.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub match_any_path: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -880,3 +886,6 @@ pub struct ScanSchedule {
     pub last_run_at: Option<String>,
     pub last_result: Option<String>,
 }
+
+#[allow(dead_code)]
+fn is_false(v: &bool) -> bool { !*v }

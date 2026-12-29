@@ -12,7 +12,7 @@ import {
   Settings,
 } from "lucide-react";
 import {
-  addAllowlist,
+  markSafe,
   cancelScan,
   createSchedule,
   deleteSchedule,
@@ -419,10 +419,10 @@ export function App() {
     await refreshPersistence();
   };
 
-  const handleMarkSafe = async (det: Detection, includePath: boolean) => {
-    await addAllowlist({
+  const handleMarkSafe = async (det: Detection) => {
+    await markSafe({
       sha256: det.sha256,
-      path: includePath ? det.file_path : null,
+      path: det.file_path,
       fileName: det.file_name,
       reason: "Marked safe by user",
     });

@@ -25,8 +25,10 @@ import {
   getSettings,
   getWatchStatus,
   isTauriRuntime,
+  keepSafeUpdateBaseline,
   listAllowlist,
   relaunchAsAdmin,
+  removeAllowlist,
   saveSettings,
   setStartInTray,
   setWatchPaused,
@@ -687,12 +689,12 @@ export function WatchView({ onChanged, onWatchToast }: WatchViewProps) {
 
       {/* Scope profiles */}
       <section className="card watch-card">
-        <SectionHead icon={<ShieldAlert size={16} />} title="Safe-File Allowed Areas" hint={`${allowlist.length} safe file${allowlist.length === 1 ? "" : "s"}`} />
+        <SectionHead icon={<ShieldAlert size={16} />} title="Marked safe" hint={`${allowlist.length} safe file${allowlist.length === 1 ? "" : "s"}`} />
         <p className="watch-desc">
-          Each safe file has a profile of folders it is expected to touch. Edit it, or let Vigil learn it during a 10-minute trial run.
+          Files marked safe are hidden from scans while Vigil watches for changes. Expand a file to edit the folders it may use or relearn them. Removing a file stops watching it and shows it in scans again.
         </p>
         {allowlist.length === 0 ? (
-          <div className="empty-inline">No safe files yet. Use Mark Safe on a detection in the Threats tab.</div>
+          <div className="empty-inline">No safe files yet. Use Mark safe on a detection in the Threats tab.</div>
         ) : (
           <div className="watch-profiles">
             {allowlist.map((entry) => {
@@ -700,6 +702,7 @@ export function WatchView({ onChanged, onWatchToast }: WatchViewProps) {
               const prof = entry.behavior_profile;
               return (
                 <div key={entry.id} className="watch-profile list-in">
+                 <div style={{ display: "flex", alignItems: "center" }}>
                   <button
                     className="watch-profile-head"
                     onClick={() => setExpandedProfile((p) => ({ ...p, [entry.id]: !profOpen }))}
@@ -720,6 +723,44 @@ export function WatchView({ onChanged, onWatchToast }: WatchViewProps) {
                     </div>
                     <ChevronDown size={16} className={profOpen ? "chev chev-open" : "chev"} />
                   </button>
+                  <div style={{ display: "flex", flexShrink: 0, gap: 6, padding: "0 12px 0 0" }}>
+                    {entry.changed_since_baseline && (
+                      <button
+                        className="btn btn-secondary btn-sm"
+                        onClick={async () => {
+                          try {
+                            await keepSafeUpdateBaseline(entry.id);
+                            await loadAll();
+                            setNotice("Updated baseline for " + entry.file_name);
+                            onChanged?.();
+                          } catch (e) {
+                            setNotice("Could not update " + entry.file_name + ": " + String(e));
+                          }
+                        }}
+                      >
+                        Keep safe (update baseline)
+                      </button>
+                    )}
+                    <button
+                      className="btn btn-secondary btn-sm"
+                      onClick={async () => {
+                        try {
+                          await removeAllowlist(entry.id);
+                          await loadAll();
+                          setNotice("Removed " + entry.file_name + " from Marked safe and stopped watching it.");
+                          onChanged?.();
+                        } catch (e) {
+                          setNotice("Could not remove " + entry.file_name + ": " + String(e));
+                        }
+                      }}
+                      aria-label={"Remove " + entry.file_name + " from Marked safe"}
+                      title="Remove from Marked safe and stop watching"
+                    >
+                      <Trash2 size={12} />
+                      Remove
+                    </button>
+                  </div>
+                 </div>
                   <Collapse open={profOpen && Boolean(prof)}>
                     {prof && (
                       <div className="watch-profile-body">

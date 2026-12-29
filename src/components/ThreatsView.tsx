@@ -7,7 +7,6 @@ import {
   Eye,
   RotateCcw,
   ShieldAlert,
-  ShieldCheck,
   Archive,
   CheckCircle2,
   ChevronDown,
@@ -33,14 +32,13 @@ import { FamilyTree } from "./FamilyTree";
 import { ActionLegend, DeleteButton, DeleteDialog, useDeleteProtection, type DeleteTarget } from "./PermanentDelete";
 import { DetectionHistoryCard } from "./DetectionHistoryCard";
 import { AllowWatchIcon, HarmCategoryIcon, VerdictIcon } from "./VigilIcons";
-import { allowAndWatchDetection } from "../api";
 
 interface ThreatsViewProps {
   activeScan: ScanRecord | null;
   quarantinedItems: QuarantineEntry[];
   onQuarantine: (detection: Detection) => Promise<void>;
   onRestore: (id: string) => Promise<void>;
-  onMarkSafe: (detection: Detection, includePath: boolean) => Promise<void>;
+  onMarkSafe: (detection: Detection) => Promise<void>;
   onKeepSafeBaseline: (allowlistId: string) => Promise<void>;
   onRemoveFromSafeList: (allowlistId: string) => Promise<void>;
   onInspectResources: (detection: Detection) => void;
@@ -125,13 +123,11 @@ export function ThreatsView({
 }: ThreatsViewProps) {
   const [tab, setTab] = useState<"detections" | "quarantine">("detections");
   const [confirmDet, setConfirmDet] = useState<Detection | null>(null);
-  const [safeModalDet, setSafeModalDet] = useState<Detection | null>(null);
   const [stopModalDet, setStopModalDet] = useState<Detection | null>(null);
   const [stopProcs, setStopProcs] = useState<RunningProcessInfo[]>([]);
   const [stopLoading, setStopLoading] = useState(false);
   const [stopStillLocked, setStopStillLocked] = useState(false);
   const [stopModalMsg, setStopModalMsg] = useState<string | null>(null);
-  const [safeIncludePath, setSafeIncludePath] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [watchedIds, setWatchedIds] = useState<Record<string, boolean>>({});
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
@@ -140,8 +136,6 @@ export function ThreatsView({
   const [leavingIds, setLeavingIds] = useState<Record<string, boolean>>({});
   const confirmPresence = usePresence(confirmDet !== null, DUR.med);
   const confirmShown = useRetained(confirmDet);
-  const safePresence = usePresence(safeModalDet !== null, DUR.med);
-  const safeShown = useRetained(safeModalDet);
   const stopPresence = usePresence(stopModalDet !== null, DUR.med);
   const stopShown = useRetained(stopModalDet);
 
@@ -233,19 +227,17 @@ export function ThreatsView({
     }
   };
 
-  const handleConfirmSafe = async () => {
-    if (!safeModalDet) return;
-    setBusyId(safeModalDet.id);
+  const handleMarkSafe = async (det: Detection) => {
+    setBusyId(det.id);
     setFeedback(null);
     try {
-      await onMarkSafe(safeModalDet, safeIncludePath);
+      await onMarkSafe(det);
+      setWatchedIds((prev) => ({ ...prev, [det.id]: true }));
       setFeedback(
-        `Added "${safeModalDet.file_name}" to Allowlist. It will be suppressed in future scans (manage in Settings > Allowlist).`
+        'Marked "' + det.file_name + '" as safe. Sentry is watching it and will alert if the file changes or behaves suspiciously.'
       );
-      setSafeModalDet(null);
-      setSafeIncludePath(false);
     } catch (err) {
-      setFeedback(`Allowlist failed: ${String(err)}`);
+      setFeedback("Mark safe failed: " + String(err));
     } finally {
       setBusyId(null);
     }
@@ -389,7 +381,7 @@ export function ThreatsView({
                         <span className="badge badge-low">Inside Archive</span>
                       )}
                       {det.allowlisted && (
-                        <span className="badge badge-clean">Allowlisted</span>
+                        <span className="badge badge-clean">Marked safe</span>
                       )}
                       {det.quarantined && (
                         <span className="badge badge-quarantined">Quarantined</span>
@@ -415,45 +407,15 @@ export function ThreatsView({
                         <Eye size={14} />
                         <span>Inspect</span>
                       </button>
-                      {!det.memory_info && !det.quarantined && !det.deletion && (
-                        <button
-                          className={`btn btn-sm btn-allow-watch${isWatched ? " is-watching" : ""}`}
-                          disabled={isWatched || busyId === det.id}
-                          onClick={async () => {
-                            setBusyId(det.id);
-                            setFeedback(null);
-                            try {
-                              await allowAndWatchDetection({
-                                sha256: det.sha256,
-                                path: det.file_path,
-                                file_name: det.file_name,
-                                reason: "Allowed & watched via one-click cheat protection",
-                              });
-                              setWatchedIds((prev) => ({ ...prev, [det.id]: true }));
-                              setFeedback(
-                                `Allowed & watching "${det.file_name}". Sentry is learning its normal scope and will only alert if it touches passwords, tokens, wallets, or unusual network targets.`
-                              );
-                            } catch (err) {
-                              setFeedback(`Allow & watch failed: ${String(err)}`);
-                            } finally {
-                              setBusyId(null);
-                            }
-                          }}
-                          title="One-click: allow this file and have Sentry learn its normal scope (game folder & config) while watching for password/token/wallet theft"
-                        >
-                          <AllowWatchIcon size={14} />
-                          <span>{isWatched ? "Watching" : "Allow & watch"}</span>
-                        </button>
-                      )}
                       {!det.deletion && (<>
                       <button
-                        className="btn btn-secondary btn-sm"
+                        className={isWatched ? "btn btn-sm btn-allow-watch is-watching" : "btn btn-sm btn-allow-watch"}
                         disabled={isWatched || busyId === det.id}
-                        onClick={() => setSafeModalDet(det)}
-                        title="Add SHA-256 to Allowlist so future scans suppress this file"
+                        onClick={() => void handleMarkSafe(det)}
+                        title="Mark this file safe and have Sentry watch it for changes and suspicious behavior"
                       >
-                        <ShieldCheck size={14} />
-                        <span>{isWatched ? "Safe" : "Mark Safe"}</span>
+                        <AllowWatchIcon size={14} />
+                        <span>{isWatched ? "Safe · Watching" : "Mark safe"}</span>
                       </button>
                       {!det.memory_info && !det.quarantined && (
                         <button
@@ -536,7 +498,7 @@ export function ThreatsView({
                       {det.allowlist_entry_id && (
                         <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
                           <button className="btn btn-secondary" style={{ fontSize: 12, padding: "4px 10px" }} onClick={async () => { await onKeepSafeBaseline(det.allowlist_entry_id!); setFeedback("Updated safe baseline for " + det.file_name + "."); }}>Keep Safe (Update Baseline)</button>
-                          <button className="btn btn-danger" style={{ fontSize: 12, padding: "4px 10px" }} onClick={async () => { await onRemoveFromSafeList(det.allowlist_entry_id!); setFeedback("Removed " + det.file_name + " from Safe List."); }}>Remove from Safe List</button>
+                          <button className="btn btn-danger" style={{ fontSize: 12, padding: "4px 10px" }} onClick={async () => { await onRemoveFromSafeList(det.allowlist_entry_id!); setFeedback("Removed " + det.file_name + " from Safe List."); }}>Remove from Marked safe</button>
                         </div>
                       )}
                     </div>
@@ -815,41 +777,6 @@ export function ThreatsView({
               >
                 <Archive size={14} />
                 <span>{busyId === confirmShown.id ? "Quarantining…" : "Move to Quarantine"}</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Allowlist / Mark Safe Modal */}
-      {safePresence.mounted && safeShown && (
-        <div className={safePresence.shown ? "modal-backdrop is-open" : "modal-backdrop"} onClick={() => setSafeModalDet(null)}>
-          <div className="modal-card" onClick={(e) => e.stopPropagation()}>
-            <h3>Mark as Safe (Allowlist)?</h3>
-            <p>
-              Future scans will suppress <strong>{safeShown.file_name}</strong> by its SHA-256
-              hash. You can remove it anytime in <strong>Settings &gt; Allowlist</strong>.
-            </p>
-            <div className="mono-path modal-path">SHA-256: {safeShown.sha256}</div>
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={safeIncludePath}
-                onChange={(e) => setSafeIncludePath(e.target.checked)}
-              />
-              <span>Restrict allowlist rule to this exact file path only</span>
-            </label>
-            <div className="modal-actions">
-              <button className="btn btn-secondary" onClick={() => setSafeModalDet(null)}>
-                Cancel
-              </button>
-              <button
-                className="btn btn-primary"
-                onClick={handleConfirmSafe}
-                disabled={busyId === safeShown.id}
-              >
-                <ShieldCheck size={14} />
-                <span>Confirm Allowlist</span>
               </button>
             </div>
           </div>

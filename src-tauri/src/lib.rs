@@ -127,6 +127,11 @@ impl AppState {
         }
 
         diag::init(&base_dir);
+        match AllowlistStore::migrate_app_data(&base_dir) {
+            Ok(0) => {}
+            Ok(n) => diag::log(format!("migrated {} safe-file entries to watched Mark safe entries", n)),
+            Err(e) => diag::log(format!("safe-file migration failed: {}", e)),
+        }
         // Remove installers left in %TEMP%\vigil-update by an earlier update.
         scanner_core::updater::cleanup_update_dir();
         diag::log(format!("Vigil {} started", env!("CARGO_PKG_VERSION")));
@@ -402,21 +407,6 @@ fn list_allowlist_impl(state: &AppState) -> Result<Vec<AllowlistEntry>, String> 
 }
 
 #[tauri::command]
-async fn add_allowlist(app: AppHandle, sha256: String, path: Option<String>, file_name: String, reason: String) -> Result<AllowlistEntry, String> {
-    run_blocking(app, true, move |state, _app| add_allowlist_impl(state, sha256, path, file_name, reason)).await
-}
-
-fn add_allowlist_impl(state: &AppState, sha256: String, path: Option<String>, file_name: String, reason: String) -> Result<AllowlistEntry, String> {
-    let entry = AllowlistStore::new(&state.data_dir)
-        .and_then(|s| s.add(sha256.clone(), path, file_name, reason))
-        .map_err(|e| e.to_string())?;
-    if let Ok(hist) = ScanHistoryStore::new(&state.data_dir) {
-        let _ = hist.mark_allowlisted(&sha256, true);
-    }
-    Ok(entry)
-}
-
-#[tauri::command]
 async fn remove_allowlist(app: AppHandle, id: String) -> Result<bool, String> {
     run_blocking(app, true, move |state, _app| remove_allowlist_impl(state, id)).await
 }
@@ -602,42 +592,47 @@ fn update_malware_hashes_feed_impl(state: &AppState) -> Result<MalwareHashStatus
 }
 
 #[tauri::command]
-async fn allow_and_watch_detection(app: AppHandle, sha256: String, path: Option<String>, file_name: String, reason: Option<String>) -> Result<AllowlistEntry, String> {
-    run_blocking(app, false, move |state, _app| allow_and_watch_detection_impl(state, sha256, path, file_name, reason)).await
+async fn mark_safe(app: AppHandle, sha256: String, path: Option<String>, file_name: String, reason: Option<String>) -> Result<AllowlistEntry, String> {
+    run_blocking(app, false, move |state, _app| mark_safe_impl(state, sha256, path, file_name, reason)).await
 }
 
-fn allow_and_watch_detection_impl(state: &AppState, sha256: String, path: Option<String>, file_name: String, reason: Option<String>) -> Result<AllowlistEntry, String> {
+fn mark_safe_impl(state: &AppState, sha256: String, path: Option<String>, file_name: String, reason: Option<String>) -> Result<AllowlistEntry, String> {
     let settings = SettingsStore::new(&state.data_dir)
         .and_then(|s| s.load())
         .unwrap_or_default();
     let yara = YaraEngine::shared(&settings.yara_rule_folders);
     let startup = cached_startup_audit();
-    let _w = write_lock("allowlist");
-    let store = AllowlistStore::new(&state.data_dir).map_err(|e| e.to_string())?;
-    let entry = store
-        .allow_and_watch(
-            &sha256,
-            path.as_deref(),
-            &file_name,
-            reason
-                .as_deref()
-                .unwrap_or("Allowed & watched via one-click cheat protection"),
-            Some(&*yara),
-            &startup,
-            None,
-            15,
-        )
-        .map_err(|e| e.to_string())?;
-    // Ensure Sentry passive behavior monitoring is enabled when user clicks "Allow & watch"
+    let entry = {
+        let _w = write_lock("allowlist");
+        let store = AllowlistStore::new(&state.data_dir).map_err(|e| e.to_string())?;
+        let entry = store
+            .mark_safe(
+                &sha256,
+                path.as_deref(),
+                &file_name,
+                reason.as_deref().unwrap_or("Marked safe by user"),
+                Some(&*yara),
+                &startup,
+                None,
+                15,
+            )
+            .map_err(|e| e.to_string())?;
+        if let Ok(hist) = ScanHistoryStore::new(&state.data_dir) {
+            let _ = hist.mark_allowlisted(&sha256, true);
+        }
+        entry
+    };
+    // Marking a file safe turns on Sentry, as the previous one-click action did.
     if let Ok(s_store) = SettingsStore::new(&state.data_dir) {
-        let _ = s_store.update(|s| {
-            s.watch_mode_enabled = true;
-        });
+        s_store
+            .update(|s| {
+                s.watch_mode_enabled = true;
+            })
+            .map_err(|e| format!("File was marked safe, but Sentry could not be turned on: {}", e))?;
         elevation::reconcile(&state.data_dir);
     }
     Ok(entry)
 }
-
 
 #[tauri::command]
 async fn keep_safe_update_baseline(app: AppHandle, id: String) -> Result<AllowlistEntry, String> {
@@ -1240,7 +1235,6 @@ pub fn run() {
             save_settings,
             get_yara_status,
             list_allowlist,
-            add_allowlist,
             remove_allowlist,
             keep_safe_update_baseline,
             update_allowlist_behavior_profile,
@@ -1257,7 +1251,7 @@ pub fn run() {
             update_loldrivers,
             get_malware_hashes_status,
             update_malware_hashes_feed,
-            allow_and_watch_detection,
+            mark_safe,
             get_watch_status,
             set_watch_mode,
             set_watch_paused,

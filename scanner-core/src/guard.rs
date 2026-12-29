@@ -1341,7 +1341,7 @@ mod tests {
         let mut entry = AllowlistEntry {
             id: "a".into(), sha256: "00".into(), path: Some(loader_path.into()), file_name: "cheat_loader.exe".into(),
             reason: String::new(), added_at: String::new(), baseline: None, last_checked_at: None,
-            changed_since_baseline: false, last_diffs: vec![], timeline: vec![], behavior_profile: None,
+            changed_since_baseline: false, last_diffs: vec![], timeline: vec![], behavior_profile: None, watched: true, match_any_path: false,
         };
         let mut profile = default_behavior_profile(Some(loader_path), "cheat_loader.exe", None);
         assert!(legitimate_owner_reason(&loader, CHROME_LOGIN, BrowserCredentials, &[entry.clone()]).is_none());

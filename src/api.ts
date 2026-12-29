@@ -274,14 +274,14 @@ export async function listAllowlist(): Promise<AllowlistEntry[]> {
   return invoke<AllowlistEntry[]>("list_allowlist");
 }
 
-export async function addAllowlist(params: {
+export async function markSafe(params: {
   sha256: string;
   path: string | null;
   fileName: string;
   reason: string;
 }): Promise<AllowlistEntry> {
   if (!isTauriRuntime()) return previewFetch<AllowlistEntry>("/api/allowlist", previewJson(params));
-  return invoke<AllowlistEntry>("add_allowlist", params);
+  return invoke<AllowlistEntry>("mark_safe", params);
 }
 
 export async function removeAllowlist(id: string): Promise<boolean> {
@@ -686,23 +686,6 @@ export async function updateMalwareHashesFeed(): Promise<MalwareHashStatus> {
     return previewFetch<MalwareHashStatus>("/api/malware-hashes/update", previewJson({}));
   }
   return invoke<MalwareHashStatus>("update_malware_hashes_feed");
-}
-
-export async function allowAndWatchDetection(params: {
-  sha256: string;
-  path: string | null;
-  file_name: string;
-  reason?: string;
-}): Promise<AllowlistEntry> {
-  if (!isTauriRuntime()) {
-    return previewFetch<AllowlistEntry>("/api/allowlist/allow-and-watch", previewJson(params));
-  }
-  return invoke<AllowlistEntry>("allow_and_watch_detection", {
-    sha256: params.sha256,
-    path: params.path,
-    fileName: params.file_name,
-    reason: params.reason ?? null,
-  });
 }
 
 // Browser preview keeps a simulated admin mode in memory.

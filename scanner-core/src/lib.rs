@@ -1163,11 +1163,11 @@ rule Custom_Beacon_PE {
 
         let store = AllowlistStore::new(dir.path()).unwrap();
         let entry = store
-            .allow_and_watch(
+            .mark_safe(
                 &sha256_hex(b"dummy cheat bytes"),
                 Some(&cheat.to_string_lossy()),
                 "my_cheat.exe",
-                "Allow & watch",
+                "Mark safe",
                 None,
                 &[],
                 Some(dir.path()),

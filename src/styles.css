@@ -2552,7 +2552,7 @@ input[type="checkbox"]:focus-visible {
 }
 
 
-/* ===== Vigil v1.2 — Cheat-Aware Verdicts, Harm Reasons, Allow & Watch, No-Defender ===== */
+/* ===== Vigil v1.2 — Cheat-Aware Verdicts, Harm Reasons, Mark safe, No-Defender ===== */
 .verdict-pill {
   display: inline-flex;
   align-items: center;

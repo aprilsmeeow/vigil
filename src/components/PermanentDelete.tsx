@@ -55,6 +55,8 @@ export function ActionLegend() {
       </button>
       <Collapse open={open}>
         <dl className="action-legend-list">
+          <dt>Mark safe</dt>
+          <dd>Stop flagging this file at this location and turn on Sentry to watch it. Vigil alerts you if the file changes or behaves suspiciously. Manage it under Sentry &gt; Marked safe.</dd>
           <dt>Quarantine</dt>
           <dd>Move to Vigil's vault, restorable anytime.</dd>
           <dt>Stop &amp; Quarantine</dt>

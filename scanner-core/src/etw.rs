@@ -1968,6 +1968,7 @@ mod tests {
                 learning_until: None,
                 learned_paths: vec![],
             }),
+            watched: true, match_any_path: false,
         }];
 
         // Noise: random non-sensitive read by non-watched process -> filtered out
@@ -2034,6 +2035,7 @@ mod tests {
             last_diffs: vec![],
             timeline: vec![],
             behavior_profile: None,
+            watched: true, match_any_path: false,
         }];
 
         let mut settings = AppSettings::default();

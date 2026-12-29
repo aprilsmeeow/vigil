@@ -18,10 +18,8 @@ import {
   getMalwareHashesStatus,
   getSettings,
   getYaraStatus,
-  keepSafeUpdateBaseline,
   listAllowlist,
   pickScanFolder,
-  removeAllowlist,
   saveSettings,
   updateLolDrivers,
   updateMalwareHashesFeed,
@@ -43,7 +41,7 @@ interface SettingsDrawerProps {
 }
 
 export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: SettingsDrawerProps) {
-  const [tab, setTab] = useState<"allowlist" | "yara" | "keys">("allowlist");
+  const [tab, setTab] = useState<"yara" | "keys">("yara");
   const [settings, setSettings] = useState<AppSettings>({
     virustotal_api_key: "",
     malwarebazaar_auth_key: "",
@@ -156,11 +154,12 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
 
         <div className="subtab-row" style={{ marginBottom: 14, flexWrap: "wrap" }}>
           <button
-            className={tab === "allowlist" ? "subtab active" : "subtab"}
-            onClick={() => setTab("allowlist")}
+            className="subtab"
+            onClick={() => { onClose(); onOpenWatch?.(); }}
+            title="Manage files marked safe in the Sentry tab"
           >
             <ShieldCheck size={14} />
-            <span>Safe Files ({allowlist.length})</span>
+            <span>Marked safe ({allowlist.length})</span>
           </button>
           <button
             className={tab === "yara" ? "subtab active" : "subtab"}
@@ -180,7 +179,7 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
 
         <div className="settings-watch-link">
           <Eye size={14} />
-          <span>Sentry settings are in the <button className="link-btn" onClick={() => { onClose(); onOpenWatch?.(); }}>Sentry tab</button>.</span>
+          <span>Files marked safe and Sentry settings are in the <button className="link-btn" onClick={() => { onClose(); onOpenWatch?.(); }}>Sentry tab</button>.</span>
         </div>
 
         {notice && (
@@ -192,64 +191,6 @@ export function SettingsDrawer({ open, onClose, onChanged, onOpenWatch }: Settin
 
         <div className="drawer-body">
           {!loaded ? <Skeleton rows={5} label="Loading settings" /> : (<>
-          {tab === "allowlist" && (
-            <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-              <p style={{ fontSize: 12, opacity: 0.8, margin: 0 }}>
-                Safe files are re-checked on every scan against their stored 8-field baseline. Their allowed-area profiles for Sentry are edited in the Sentry tab.
-              </p>
-              {allowlist.length === 0 ? (
-                <div className="empty-state">No safe files yet. Mark a detection safe from the Threats view.</div>
-              ) : (
-                allowlist.map((entry) => (
-                    <div key={entry.id} className="card" style={{ padding: 12 }}>
-                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
-                        <div>
-                          <div style={{ fontWeight: 600, fontSize: 13 }}>
-                            {entry.file_name}{" "}
-                            {entry.changed_since_baseline ? (
-                              <span className="badge badge-critical" style={{ marginLeft: 6 }}>Changed since baseline</span>
-                            ) : (
-                              <span className="badge badge-clean" style={{ marginLeft: 6 }}>Baseline intact</span>
-                            )}
-                          </div>
-                          <div className="mono-inline" style={{ fontSize: 11, opacity: 0.72 }}>
-                            {entry.path ?? entry.sha256.slice(0, 16) + "…"}
-                          </div>
-                        </div>
-                        <div style={{ display: "flex", gap: 6 }}>
-                          {entry.changed_since_baseline && (
-                            <button
-                              className="btn btn-secondary"
-                              style={{ fontSize: 11, padding: "4px 8px" }}
-                              onClick={async () => {
-                                await keepSafeUpdateBaseline(entry.id);
-                                await loadAll();
-                                setNotice("Updated baseline for " + entry.file_name);
-                                onChanged?.();
-                              }}
-                            >
-                              Keep Safe
-                            </button>
-                          )}
-                          <button
-                            className="icon-btn"
-                            onClick={async () => {
-                              await removeAllowlist(entry.id);
-                              await loadAll();
-                              onChanged?.();
-                            }}
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </div>
-                      </div>
-
-                    </div>
-                ))
-              )}
-            </div>
-          )}
-
           {tab === "yara" && (
             <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
               <div className="card" style={{ padding: 14 }}>
