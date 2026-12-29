@@ -1,0 +1,481 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import type {
+  AllowlistEntry,
+  AppSettings,
+  DefaultTargetsResponse,
+  QuarantineEntry,
+  ReputationLookupResponse,
+  ResourceAccessReport,
+  RestoreResult,
+  ScanMode,
+  ScanProgress,
+  ScanRecord,
+  ScanSchedule,
+  ScheduleFrequency,
+  SeverityLevel,
+  StartupItem,
+  BehaviorProfile,
+  Detection,
+  FamilyQuarantineResult,
+  FamilyRestoreResult,
+  LolDriversStatus,
+  ToastRecord,
+  WatchStatus,
+  YaraStatusReport,
+} from "./types";
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+interface PreviewScanStatus {
+  running: boolean;
+  progress: ScanProgress | null;
+  last_completed: ScanRecord | null;
+}
+
+const previewProgressHandlers = new Set<(progress: ScanProgress) => void>();
+const previewCompleteHandlers = new Set<(record: ScanRecord) => void>();
+let previewPollTimer: number | null = null;
+let previewBaselineCompletedId: string | null = null;
+let previewSawRunning = false;
+let previewLastProgressKey = "";
+let previewAwaitingCompletion = false;
+
+async function previewFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, init);
+  const text = await res.text();
+  if (!res.ok) {
+    let message = text || `Request failed (${res.status})`;
+    try {
+      const parsed = JSON.parse(text) as { error?: string };
+      if (parsed && typeof parsed.error === "string") message = parsed.error;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(message);
+  }
+  return (text ? JSON.parse(text) : null) as T;
+}
+
+function previewJson(body: unknown): RequestInit {
+  return {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  };
+}
+
+function stopPreviewPolling() {
+  if (previewPollTimer !== null) {
+    window.clearInterval(previewPollTimer);
+    previewPollTimer = null;
+  }
+}
+
+async function pollPreviewStatus() {
+  const status = await previewFetch<PreviewScanStatus>("/api/scan/status");
+  if (status.progress) {
+    const key = [
+      status.progress.scan_id,
+      status.progress.files_scanned,
+      status.progress.percent,
+      status.progress.current_file,
+    ].join(":");
+    if (key !== previewLastProgressKey) {
+      previewLastProgressKey = key;
+      for (const handler of previewProgressHandlers) handler(status.progress);
+    }
+  }
+
+  if (status.running) {
+    previewSawRunning = true;
+    return;
+  }
+
+  if (!previewAwaitingCompletion) return;
+
+  const done = status.last_completed;
+  if (done && (previewSawRunning || done.id !== previewBaselineCompletedId)) {
+    previewAwaitingCompletion = false;
+    stopPreviewPolling();
+    for (const handler of previewCompleteHandlers) handler(done);
+  }
+}
+
+function startPreviewPolling() {
+  if (previewPollTimer !== null) return;
+  previewPollTimer = window.setInterval(() => {
+    pollPreviewStatus().catch(() => {});
+  }, 150);
+  void pollPreviewStatus().catch(() => {});
+}
+
+export async function getDefaultScanTargets(): Promise<DefaultTargetsResponse> {
+  if (!isTauriRuntime()) return previewFetch<DefaultTargetsResponse>("/api/targets");
+  return invoke<DefaultTargetsResponse>("get_default_scan_targets");
+}
+
+export async function pickScanFolder(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  const selected = await open({
+    directory: true,
+    multiple: false,
+    title: "Select folder for Vigil",
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function startScan(mode: ScanMode, customPath?: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    const cur = await previewFetch<PreviewScanStatus>("/api/scan/status");
+    previewBaselineCompletedId = cur.last_completed?.id ?? null;
+    previewSawRunning = false;
+    previewLastProgressKey = "";
+    previewAwaitingCompletion = true;
+    await previewFetch("/api/scan/start", previewJson({ mode, customPath: customPath ?? null }));
+    startPreviewPolling();
+    return "started";
+  }
+  return invoke<string>("start_scan", { mode, customPath: customPath ?? null });
+}
+
+export async function cancelScan(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const res = await previewFetch<{ cancelled: boolean }>("/api/scan/cancel", { method: "POST" });
+    return res.cancelled;
+  }
+  return invoke<boolean>("cancel_scan");
+}
+
+export async function getScanHistory(): Promise<ScanRecord[]> {
+  if (!isTauriRuntime()) return previewFetch<ScanRecord[]>("/api/history");
+  return invoke<ScanRecord[]>("get_scan_history");
+}
+
+export async function getStartupAudit(): Promise<StartupItem[]> {
+  if (!isTauriRuntime()) return previewFetch<StartupItem[]>("/api/startup");
+  return invoke<StartupItem[]>("get_startup_audit");
+}
+
+export async function quarantineThreat(params: {
+  filePath: string;
+  classificationLabel: string;
+  severity: SeverityLevel;
+  description: string;
+}): Promise<QuarantineEntry> {
+  if (!isTauriRuntime()) return previewFetch<QuarantineEntry>("/api/quarantine", previewJson(params));
+  return invoke<QuarantineEntry>("quarantine_threat", params);
+}
+
+export async function listQuarantined(): Promise<QuarantineEntry[]> {
+  if (!isTauriRuntime()) return previewFetch<QuarantineEntry[]>("/api/quarantine");
+  return invoke<QuarantineEntry[]>("list_quarantined");
+}
+
+export async function restoreQuarantined(id: string): Promise<RestoreResult> {
+  if (!isTauriRuntime()) {
+    return previewFetch<RestoreResult>("/api/quarantine/restore", previewJson({ id }));
+  }
+  return invoke<RestoreResult>("restore_quarantined", { id });
+}
+
+export async function inspectResourceAccess(filePath: string): Promise<ResourceAccessReport> {
+  if (!isTauriRuntime()) {
+    return previewFetch<ResourceAccessReport>("/api/resources", previewJson({ filePath }));
+  }
+  return invoke<ResourceAccessReport>("inspect_resource_access", { filePath });
+}
+
+export async function getSettings(): Promise<AppSettings> {
+  if (!isTauriRuntime()) return previewFetch<AppSettings>("/api/settings");
+  return invoke<AppSettings>("get_settings");
+}
+
+export async function saveSettings(settings: AppSettings): Promise<AppSettings> {
+  if (!isTauriRuntime()) return previewFetch<AppSettings>("/api/settings", previewJson(settings));
+  return invoke<AppSettings>("save_settings", { settings });
+}
+
+export async function getYaraStatus(): Promise<YaraStatusReport> {
+  if (!isTauriRuntime()) return previewFetch<YaraStatusReport>("/api/yara/status");
+  return invoke<YaraStatusReport>("get_yara_status");
+}
+
+export async function listAllowlist(): Promise<AllowlistEntry[]> {
+  if (!isTauriRuntime()) return previewFetch<AllowlistEntry[]>("/api/allowlist");
+  return invoke<AllowlistEntry[]>("list_allowlist");
+}
+
+export async function addAllowlist(params: {
+  sha256: string;
+  path: string | null;
+  fileName: string;
+  reason: string;
+}): Promise<AllowlistEntry> {
+  if (!isTauriRuntime()) return previewFetch<AllowlistEntry>("/api/allowlist", previewJson(params));
+  return invoke<AllowlistEntry>("add_allowlist", params);
+}
+
+export async function removeAllowlist(id: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const res = await previewFetch<{ removed: boolean }>("/api/allowlist/remove", previewJson({ id }));
+    return res.removed;
+  }
+  return invoke<boolean>("remove_allowlist", { id });
+}
+
+export async function lookupReputation(sha256: string): Promise<ReputationLookupResponse> {
+  if (!isTauriRuntime()) {
+    return previewFetch<ReputationLookupResponse>("/api/reputation", previewJson({ sha256 }));
+  }
+  return invoke<ReputationLookupResponse>("lookup_reputation", { sha256 });
+}
+
+export async function exportReport(scanId: string, format: "html" | "pdf"): Promise<string> {
+  if (!isTauriRuntime()) {
+    const url = `/api/reports/${encodeURIComponent(scanId)}/${format}`;
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `vigil-report-${scanId.slice(0, 8)}.${format}`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    return `Downloaded vigil-report-${scanId.slice(0, 8)}.${format}`;
+  }
+  const dest = await save({
+    title: `Save Vigil ${format.toUpperCase()} Report`,
+    defaultPath: `vigil-report-${scanId.slice(0, 8)}.${format}`,
+    filters: [{ name: format.toUpperCase(), extensions: [format] }],
+  });
+  if (!dest) return "Cancelled";
+  return invoke<string>("export_report_file", { scanId, format, destPath: dest });
+}
+
+export async function listSchedules(): Promise<ScanSchedule[]> {
+  if (!isTauriRuntime()) return previewFetch<ScanSchedule[]>("/api/schedules");
+  return invoke<ScanSchedule[]>("list_schedules");
+}
+
+export async function getDueSchedules(): Promise<ScanSchedule[]> {
+  if (!isTauriRuntime()) return previewFetch<ScanSchedule[]>("/api/schedules/due");
+  return invoke<ScanSchedule[]>("get_due_schedules");
+}
+
+export async function createSchedule(params: {
+  name: string;
+  frequency: ScheduleFrequency;
+  time_hhmm: string;
+  day_of_week: number | null;
+  day_of_month: number | null;
+  scan_mode: ScanMode;
+  custom_path: string | null;
+  launch_at_scheduled_time: boolean;
+}): Promise<ScanSchedule> {
+  if (!isTauriRuntime()) return previewFetch<ScanSchedule>("/api/schedules", previewJson(params));
+  return invoke<ScanSchedule>("create_schedule", {
+    name: params.name,
+    frequency: params.frequency,
+    timeHhmm: params.time_hhmm,
+    dayOfWeek: params.day_of_week,
+    dayOfMonth: params.day_of_month,
+    scanMode: params.scan_mode,
+    customPath: params.custom_path,
+    launchAtScheduledTime: params.launch_at_scheduled_time,
+  });
+}
+
+export async function toggleScheduleTask(id: string, enable: boolean): Promise<ScanSchedule> {
+  if (!isTauriRuntime()) {
+    return previewFetch<ScanSchedule>("/api/schedules/toggle", previewJson({ id, enable }));
+  }
+  return invoke<ScanSchedule>("toggle_schedule_task", { id, enable });
+}
+
+export async function deleteSchedule(id: string): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    const res = await previewFetch<{ deleted: boolean }>("/api/schedules/delete", previewJson({ id }));
+    return res.deleted;
+  }
+  return invoke<boolean>("delete_schedule", { id });
+}
+
+export async function recordScheduleRun(id: string, resultSummary: string): Promise<ScanSchedule> {
+  if (!isTauriRuntime()) {
+    return previewFetch<ScanSchedule>(
+      "/api/schedules/record-run",
+      previewJson({ id, result_summary: resultSummary })
+    );
+  }
+  return invoke<ScanSchedule>("record_schedule_run", { id, resultSummary });
+}
+
+export async function onScanProgress(
+  handler: (progress: ScanProgress) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    previewProgressHandlers.add(handler);
+    return () => {
+      previewProgressHandlers.delete(handler);
+    };
+  }
+  return listen<ScanProgress>("scan-progress", (e) => handler(e.payload));
+}
+
+export async function onScanComplete(
+  handler: (record: ScanRecord) => void
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    previewCompleteHandlers.add(handler);
+    return () => {
+      previewCompleteHandlers.delete(handler);
+    };
+  }
+  return listen<ScanRecord>("scan-complete", (e) => handler(e.payload));
+}
+
+// ---- Drivers / LOLDrivers ----
+export async function getLolDriversStatus(): Promise<LolDriversStatus> {
+  if (!isTauriRuntime()) {
+    return previewFetch<LolDriversStatus>("/api/drivers/loldrivers-status");
+  }
+  return invoke<LolDriversStatus>("get_loldrivers_status");
+}
+
+export async function updateLolDrivers(): Promise<LolDriversStatus> {
+  if (!isTauriRuntime()) {
+    return previewFetch<LolDriversStatus>("/api/drivers/update-loldrivers", previewJson({}));
+  }
+  return invoke<LolDriversStatus>("update_loldrivers");
+}
+
+// ---- Safe-File Baseline & Behavior Profiles ----
+export async function keepSafeUpdateBaseline(id: string): Promise<AllowlistEntry> {
+  if (!isTauriRuntime()) {
+    return previewFetch<AllowlistEntry>("/api/allowlist/keep-safe", previewJson({ id }));
+  }
+  return invoke<AllowlistEntry>("keep_safe_update_baseline", { id });
+}
+
+export async function updateBehaviorProfile(
+  id: string,
+  profile: BehaviorProfile
+): Promise<AllowlistEntry> {
+  if (!isTauriRuntime()) {
+    return previewFetch<AllowlistEntry>("/api/allowlist/profile", previewJson({ id, profile }));
+  }
+  return invoke<AllowlistEntry>("update_allowlist_behavior_profile", { id, profile });
+}
+
+export async function startLearningMode(id: string, minutes: number): Promise<AllowlistEntry> {
+  if (!isTauriRuntime()) {
+    return previewFetch<AllowlistEntry>("/api/allowlist/learn", previewJson({ id, minutes }));
+  }
+  return invoke<AllowlistEntry>("start_allowlist_learning_mode", { id, minutes });
+}
+
+// ---- Sentry & Behavior Monitoring ----
+export async function getWatchStatus(): Promise<WatchStatus> {
+  if (!isTauriRuntime()) {
+    return previewFetch<WatchStatus>("/api/watch/status");
+  }
+  return invoke<WatchStatus>("get_watch_status");
+}
+
+export async function setWatchMode(enabled: boolean): Promise<WatchStatus> {
+  if (!isTauriRuntime()) {
+    return previewFetch<WatchStatus>("/api/watch/toggle", previewJson({ enabled }));
+  }
+  return invoke<WatchStatus>("set_watch_mode", { enabled });
+}
+
+export async function setWatchPaused(paused: boolean): Promise<WatchStatus> {
+  if (!isTauriRuntime()) {
+    return previewFetch<WatchStatus>("/api/watch/pause", previewJson({ paused }));
+  }
+  return invoke<WatchStatus>("set_watch_paused", { paused });
+}
+
+export async function setStartInTray(enabled: boolean): Promise<WatchStatus> {
+  if (!isTauriRuntime()) {
+    return previewFetch<WatchStatus>("/api/watch/autostart", previewJson({ enabled }));
+  }
+  return invoke<WatchStatus>("set_start_in_tray", { enabled });
+}
+
+export async function relaunchAsAdmin(): Promise<{ ok: boolean; note?: string }> {
+  if (!isTauriRuntime()) {
+    return previewFetch<{ ok: boolean; note?: string }>("/api/watch/relaunch-admin", previewJson({}));
+  }
+  await invoke<void>("relaunch_vigil_as_admin");
+  return { ok: true };
+}
+
+export async function simulateWatchDrift(): Promise<{
+  detections: Detection[];
+  toast: ToastRecord | null;
+  watch_status: WatchStatus;
+}> {
+  return previewFetch("/api/watch/simulate-drift", previewJson({}));
+}
+
+export async function simulateWatchEtw(): Promise<{
+  detection: Detection | null;
+  toast: ToastRecord | null;
+  process_stopped: boolean;
+  watch_status: WatchStatus;
+}> {
+  return previewFetch("/api/watch/simulate-etw", previewJson({}));
+}
+
+export async function quarantineFamily(params: {
+  filePath: string;
+  classificationLabel: string;
+  severity: SeverityLevel;
+  description: string;
+  relatedPaths: string[];
+}): Promise<FamilyQuarantineResult> {
+  if (!isTauriRuntime()) {
+    return previewFetch<FamilyQuarantineResult>(
+      "/api/quarantine/family",
+      previewJson({
+        file_path: params.filePath,
+        classification_label: params.classificationLabel,
+        severity: params.severity,
+        description: params.description,
+        related_paths: params.relatedPaths,
+      })
+    );
+  }
+  return invoke<FamilyQuarantineResult>("quarantine_family", params);
+}
+
+export async function restoreFamily(familyGroupId: string): Promise<FamilyRestoreResult> {
+  if (!isTauriRuntime()) {
+    return previewFetch<FamilyRestoreResult>(
+      "/api/quarantine/restore-family",
+      previewJson({ family_group_id: familyGroupId })
+    );
+  }
+  return invoke<FamilyRestoreResult>("restore_family", { familyGroupId });
+}
+
+export async function simulateWatchSpawn(): Promise<{
+  detection: Detection | null;
+  toast: ToastRecord | null;
+  process_stopped: boolean;
+  watch_status: WatchStatus;
+}> {
+  return previewFetch("/api/watch/simulate-spawn", previewJson({}));
+}
+
+export async function simulateSentryGuard(): Promise<{
+  findings: unknown[];
+  detections: Detection[];
+  toasts: ToastRecord[];
+  watch_status: WatchStatus;
+}> {
+  return previewFetch("/api/sentry/simulate-guard", previewJson({}));
+}

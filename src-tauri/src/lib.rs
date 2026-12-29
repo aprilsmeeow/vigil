@@ -1,0 +1,878 @@
+use chrono::Utc;
+use directories::ProjectDirs;
+use scanner_core::allowlist::AllowlistStore;
+use scanner_core::behavior::{
+    is_process_elevated, relaunch_as_admin, should_emit_toast, ToastHistoryStore,
+};
+use scanner_core::drivers::{update_loldrivers_from_network, LolDriversDb};
+use scanner_core::etw::EtwConsumerController;
+use scanner_core::watch::{
+    default_watch_folders, handle_watched_file_event, set_start_in_tray_at_signin,
+    EventDebouncer, WatchActivityStore,
+};
+use scanner_core::history::ScanHistoryStore;
+use scanner_core::models::{
+    AllowlistEntry, AppSettings, BehaviorProfile, LolDriversStatus, QuarantineEntry,
+    ReputationLookupResponse, ResourceAccessReport, RestoreResult, ScanProgress, ScanRecord,
+    ScanSchedule, ScheduleFrequency, SeverityLevel, StartupItem, ToastRecord, WatchStatus,
+    YaraStatusReport,
+};
+use scanner_core::quarantine::QuarantineVault;
+use scanner_core::report::{generate_html_report, generate_pdf_report};
+use scanner_core::reputation::lookup_hash_reputation;
+use scanner_core::resources::analyze_resource_access;
+use scanner_core::rules::analyze_bytes;
+use scanner_core::scanner::{
+    default_full_scan_targets, default_quick_scan_targets, run_scan, ScanOptions,
+};
+use scanner_core::schedule::ScheduleStore;
+use scanner_core::settings::SettingsStore;
+use scanner_core::startup::run_startup_audit;
+use scanner_core::yara::YaraEngine;
+use serde::Serialize;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_notification::NotificationExt;
+
+pub struct AppState {
+    pub data_dir: PathBuf,
+    pub vault_dir: PathBuf,
+    pub active_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    pub explicit_quit: AtomicBool,
+    pub etw: Arc<EtwConsumerController>,
+}
+
+impl AppState {
+    fn new() -> Self {
+        let base_dir = ProjectDirs::from("com", "vigil", "Vigil")
+            .map(|p| p.data_local_dir().to_path_buf())
+            .unwrap_or_else(|| std::env::temp_dir().join("vigil-scanner"));
+        let vault_dir = base_dir.join("quarantine-vault");
+        let _ = fs::create_dir_all(&base_dir);
+        let _ = fs::create_dir_all(&vault_dir);
+        Self {
+            data_dir: base_dir,
+            vault_dir,
+            active_cancel: Mutex::new(None),
+            explicit_quit: AtomicBool::new(false),
+            etw: Arc::new(EtwConsumerController::new()),
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct DefaultTargetsResponse {
+    pub full_scan_paths: Vec<String>,
+    pub quick_scan_paths: Vec<String>,
+    pub vault_dir: String,
+    pub data_dir: String,
+}
+
+#[tauri::command]
+fn get_default_scan_targets(state: State<'_, AppState>) -> DefaultTargetsResponse {
+    let full = default_full_scan_targets()
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    let quick = default_quick_scan_targets(None)
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    DefaultTargetsResponse {
+        full_scan_paths: full,
+        quick_scan_paths: quick,
+        vault_dir: state.vault_dir.to_string_lossy().to_string(),
+        data_dir: state.data_dir.to_string_lossy().to_string(),
+    }
+}
+
+#[tauri::command]
+fn start_scan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    mode: String,
+    custom_path: Option<String>,
+    include_memory_scan: Option<bool>,
+    include_driver_audit: Option<bool>,
+) -> Result<String, String> {
+    let mut guard = state
+        .active_cancel
+        .lock()
+        .map_err(|_| "Scanner state lock poisoned".to_string())?;
+    if guard.is_some() {
+        return Err("A scan is already running".to_string());
+    }
+
+    let settings = SettingsStore::new(&state.data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let yara = Arc::new(YaraEngine::load_from_folders(&settings.yara_rule_folders));
+    let allowlist = AllowlistStore::new(&state.data_dir)
+        .and_then(|s| s.list())
+        .unwrap_or_default();
+
+    let options = match mode.as_str() {
+        "custom" => {
+            let path_str = custom_path
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "Custom scan requires a folder path".to_string())?;
+            let p = PathBuf::from(&path_str);
+            if !p.exists() {
+                return Err(format!("Selected path does not exist: {}", path_str));
+            }
+            ScanOptions {
+                target_paths: vec![p],
+                exclude_dirs: vec![state.vault_dir.clone()],
+                label: path_str,
+                scan_mode: "custom".to_string(),
+                yara_engine: Some(yara),
+                allowlist,
+                include_startup_audit: true,
+                startup_sandbox_root: None,
+                include_memory_scan: include_memory_scan.unwrap_or(true),
+                include_driver_audit: include_driver_audit.unwrap_or(true),
+                skip_anticheat_processes: settings.skip_anticheat_processes,
+                data_dir: Some(state.data_dir.clone()),
+            }
+        }
+        "quick" => {
+            let targets = default_quick_scan_targets(None);
+            ScanOptions {
+                target_paths: targets,
+                exclude_dirs: vec![state.vault_dir.clone()],
+                label: "Quick Scan (Downloads, Desktop, Temp, AppData, Startup & Processes)"
+                    .to_string(),
+                scan_mode: "quick".to_string(),
+                yara_engine: Some(yara),
+                allowlist,
+                include_startup_audit: true,
+                startup_sandbox_root: None,
+                include_memory_scan: false,
+                include_driver_audit: false,
+                skip_anticheat_processes: settings.skip_anticheat_processes,
+                data_dir: Some(state.data_dir.clone()),
+            }
+        }
+        _ => {
+            let targets = default_full_scan_targets();
+            let label = format!(
+                "Full System Scan ({})",
+                targets
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            ScanOptions {
+                target_paths: targets,
+                exclude_dirs: vec![state.vault_dir.clone()],
+                label,
+                scan_mode: "full".to_string(),
+                yara_engine: Some(yara),
+                allowlist,
+                include_startup_audit: true,
+                startup_sandbox_root: None,
+                include_memory_scan: include_memory_scan.unwrap_or(true),
+                include_driver_audit: include_driver_audit.unwrap_or(true),
+                skip_anticheat_processes: settings.skip_anticheat_processes,
+                data_dir: Some(state.data_dir.clone()),
+            }
+        }
+    };
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    *guard = Some(cancel_flag.clone());
+    drop(guard);
+
+    let data_dir = state.data_dir.clone();
+    let app_handle = app.clone();
+
+    std::thread::spawn(move || {
+        let mut last_emit = std::time::Instant::now();
+        let record = run_scan(&options, cancel_flag, |progress: ScanProgress| {
+            if progress.percent >= 100.0 || last_emit.elapsed().as_millis() >= 50 {
+                let _ = app_handle.emit("scan-progress", &progress);
+                last_emit = std::time::Instant::now();
+            }
+        });
+
+        if let Ok(store) = ScanHistoryStore::new(&data_dir) {
+            let _ = store.save_record(record.clone());
+        }
+
+        let _ = app_handle.emit("scan-complete", &record);
+        if let Ok(mut g) = app_handle.state::<AppState>().active_cancel.lock() {
+            *g = None;
+        }
+    });
+
+    Ok("started".to_string())
+}
+
+#[tauri::command]
+fn cancel_scan(state: State<'_, AppState>) -> Result<bool, String> {
+    let guard = state
+        .active_cancel
+        .lock()
+        .map_err(|_| "Scanner state lock poisoned".to_string())?;
+    if let Some(ref flag) = *guard {
+        flag.store(true, Ordering::Relaxed);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+fn get_scan_history(state: State<'_, AppState>) -> Result<Vec<ScanRecord>, String> {
+    let store = ScanHistoryStore::new(&state.data_dir).map_err(|e| e.to_string())?;
+    store.list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_scan_by_id(state: State<'_, AppState>, scan_id: String) -> Result<Option<ScanRecord>, String> {
+    let store = ScanHistoryStore::new(&state.data_dir).map_err(|e| e.to_string())?;
+    store.get(&scan_id).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_startup_audit() -> Vec<StartupItem> {
+    run_startup_audit(None)
+}
+
+#[tauri::command]
+fn quarantine_threat(
+    state: State<'_, AppState>,
+    file_path: String,
+    classification_label: String,
+    severity: SeverityLevel,
+    description: String,
+) -> Result<QuarantineEntry, String> {
+    let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
+    let entry = vault
+        .quarantine_file(
+            &PathBuf::from(&file_path),
+            classification_label,
+            severity,
+            description,
+        )
+        .map_err(|e| e.to_string())?;
+
+    if let Ok(store) = ScanHistoryStore::new(&state.data_dir) {
+        let _ = store.mark_quarantined(&file_path, Some(entry.id.clone()));
+    }
+    Ok(entry)
+}
+
+#[tauri::command]
+fn list_quarantined(state: State<'_, AppState>) -> Result<Vec<QuarantineEntry>, String> {
+    let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
+    vault.list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn restore_quarantined(state: State<'_, AppState>, id: String) -> Result<RestoreResult, String> {
+    let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
+    let restored = vault.restore(&id).map_err(|e| e.to_string())?;
+
+    if let Ok(store) = ScanHistoryStore::new(&state.data_dir) {
+        let _ = store.mark_quarantined(&restored.restored_path, None);
+    }
+    Ok(restored)
+}
+
+#[tauri::command]
+fn inspect_resource_access(file_path: String) -> Result<ResourceAccessReport, String> {
+    let path = PathBuf::from(&file_path);
+    if !path.exists() {
+        return Err(format!("File no longer exists at {}", file_path));
+    }
+    let data = fs::read(&path).map_err(|e| e.to_string())?;
+    if let Some(hit) = analyze_bytes(&path, &data) {
+        Ok(analyze_resource_access(
+            &path,
+            hit.pe_info.as_ref(),
+            &hit.extracted_strings,
+        ))
+    } else {
+        Ok(analyze_resource_access(&path, None, &[]))
+    }
+}
+
+#[tauri::command]
+fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+    SettingsStore::new(&state.data_dir)
+        .and_then(|s| s.load())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
+    let saved = SettingsStore::new(&state.data_dir)
+        .and_then(|s| s.save_preferences(settings))
+        .map_err(|e| e.to_string())?;
+    state.etw.reconcile(&saved, &state.data_dir, &state.vault_dir);
+    Ok(saved)
+}
+
+#[tauri::command]
+fn get_yara_status(state: State<'_, AppState>) -> Result<YaraStatusReport, String> {
+    let settings = SettingsStore::new(&state.data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let engine = YaraEngine::load_from_folders(&settings.yara_rule_folders);
+    Ok(engine.status_report())
+}
+
+#[tauri::command]
+fn list_allowlist(state: State<'_, AppState>) -> Result<Vec<AllowlistEntry>, String> {
+    AllowlistStore::new(&state.data_dir)
+        .and_then(|s| s.list())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn add_allowlist(
+    state: State<'_, AppState>,
+    sha256: String,
+    path: Option<String>,
+    file_name: String,
+    reason: String,
+) -> Result<AllowlistEntry, String> {
+    let entry = AllowlistStore::new(&state.data_dir)
+        .and_then(|s| s.add(sha256.clone(), path, file_name, reason))
+        .map_err(|e| e.to_string())?;
+    if let Ok(hist) = ScanHistoryStore::new(&state.data_dir) {
+        let _ = hist.mark_allowlisted(&sha256, true);
+    }
+    Ok(entry)
+}
+
+#[tauri::command]
+fn remove_allowlist(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    let sha = AllowlistStore::new(&state.data_dir)
+        .and_then(|s| s.list())
+        .ok()
+        .and_then(|list| list.into_iter().find(|e| e.id == id).map(|e| e.sha256));
+    let removed = AllowlistStore::new(&state.data_dir)
+        .and_then(|s| s.remove(&id))
+        .map_err(|e| e.to_string())?;
+    if let Some(s) = sha {
+        if let Ok(hist) = ScanHistoryStore::new(&state.data_dir) {
+            let _ = hist.mark_allowlisted(&s, false);
+        }
+    }
+    Ok(removed)
+}
+
+#[tauri::command]
+fn lookup_reputation(
+    state: State<'_, AppState>,
+    sha256: String,
+) -> Result<ReputationLookupResponse, String> {
+    let settings = SettingsStore::new(&state.data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    Ok(lookup_hash_reputation(&sha256, &settings))
+}
+
+#[tauri::command]
+fn export_report_file(
+    state: State<'_, AppState>,
+    scan_id: String,
+    format: String,
+    dest_path: String,
+) -> Result<String, String> {
+    let rec = ScanHistoryStore::new(&state.data_dir)
+        .and_then(|s| s.get(&scan_id))
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "Scan record not found".to_string())?;
+
+    match format.as_str() {
+        "html" => {
+            let html = generate_html_report(&rec);
+            fs::write(&dest_path, html).map_err(|e| e.to_string())?;
+        }
+        "pdf" => {
+            let pdf = generate_pdf_report(&rec);
+            fs::write(&dest_path, pdf).map_err(|e| e.to_string())?;
+        }
+        _ => return Err("Unsupported report format".to_string()),
+    }
+    Ok(dest_path)
+}
+
+#[tauri::command]
+fn list_schedules(state: State<'_, AppState>) -> Result<Vec<ScanSchedule>, String> {
+    ScheduleStore::new(&state.data_dir)
+        .and_then(|s| s.list())
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn get_due_schedules(state: State<'_, AppState>) -> Result<Vec<ScanSchedule>, String> {
+    ScheduleStore::new(&state.data_dir)
+        .and_then(|s| s.due_schedules(Utc::now()))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn create_schedule(
+    state: State<'_, AppState>,
+    name: String,
+    frequency: ScheduleFrequency,
+    time_hhmm: String,
+    day_of_week: Option<u8>,
+    day_of_month: Option<u8>,
+    scan_mode: String,
+    custom_path: Option<String>,
+    launch_at_scheduled_time: bool,
+) -> Result<ScanSchedule, String> {
+    ScheduleStore::new(&state.data_dir)
+        .and_then(|s| {
+            s.create(
+                name,
+                frequency,
+                time_hhmm,
+                day_of_week,
+                day_of_month,
+                scan_mode,
+                custom_path,
+                launch_at_scheduled_time,
+            )
+        })
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn toggle_schedule_task(
+    state: State<'_, AppState>,
+    id: String,
+    enable: bool,
+) -> Result<ScanSchedule, String> {
+    ScheduleStore::new(&state.data_dir)
+        .and_then(|s| s.toggle_launch_task(&id, enable))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn delete_schedule(state: State<'_, AppState>, id: String) -> Result<bool, String> {
+    ScheduleStore::new(&state.data_dir)
+        .and_then(|s| s.delete(&id))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn record_schedule_run(
+    state: State<'_, AppState>,
+    id: String,
+    result_summary: String,
+) -> Result<ScanSchedule, String> {
+    ScheduleStore::new(&state.data_dir)
+        .and_then(|s| s.record_run(&id, result_summary))
+        .map_err(|e| e.to_string())
+}
+
+
+#[tauri::command]
+fn get_loldrivers_status(state: State<'_, AppState>) -> LolDriversStatus {
+    LolDriversDb::load(Some(&state.data_dir)).status()
+}
+
+#[tauri::command]
+fn update_loldrivers(state: State<'_, AppState>) -> Result<LolDriversStatus, String> {
+    update_loldrivers_from_network(&state.data_dir)
+}
+
+#[tauri::command]
+fn keep_safe_update_baseline(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<AllowlistEntry, String> {
+    let settings = SettingsStore::new(&state.data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let yara = YaraEngine::load_from_folders(&settings.yara_rule_folders);
+    let startup = run_startup_audit(None);
+    AllowlistStore::new(&state.data_dir)
+        .and_then(|s| s.update_baseline(&id, Some(&yara), &startup))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn update_allowlist_behavior_profile(
+    state: State<'_, AppState>,
+    id: String,
+    profile: BehaviorProfile,
+) -> Result<AllowlistEntry, String> {
+    AllowlistStore::new(&state.data_dir)
+        .and_then(|s| s.update_behavior_profile(&id, profile))
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn start_allowlist_learning_mode(
+    state: State<'_, AppState>,
+    id: String,
+    minutes: u32,
+) -> Result<AllowlistEntry, String> {
+    AllowlistStore::new(&state.data_dir)
+        .and_then(|s| s.start_learning_mode(&id, minutes))
+        .map_err(|e| e.to_string())
+}
+
+fn build_watch_status(data_dir: &PathBuf, etw: &EtwConsumerController) -> WatchStatus {
+    let settings = SettingsStore::new(data_dir)
+        .and_then(|s| s.load())
+        .unwrap_or_default();
+    let watched_folders = if settings.watch_folders.is_empty() {
+        default_watch_folders(None)
+    } else {
+        settings.watch_folders.clone()
+    };
+    let recent_activity = WatchActivityStore::new(data_dir)
+        .map(|s| s.list())
+        .unwrap_or_default();
+    let recent_toasts = ToastHistoryStore::new(data_dir)
+        .map(|s| s.list())
+        .unwrap_or_default();
+    WatchStatus {
+        enabled: settings.watch_mode_enabled,
+        paused: settings.watch_paused,
+        watched_folders,
+        active_watcher: settings.watch_mode_enabled && !settings.watch_paused,
+        process_check_enabled: settings.watch_process_check_enabled,
+        start_in_tray_at_signin: settings.start_in_tray_at_signin,
+        recent_activity,
+        toast_min_severity: settings.watch_toast_min_severity,
+        behavior_monitoring_enabled: settings.watch_behavior_monitoring_enabled,
+        is_elevated: is_process_elevated(),
+        default_response_action: settings.watch_default_response_action,
+        default_also_stop_process: settings.watch_default_also_stop_process,
+        default_grace_threshold: settings.watch_default_grace_threshold,
+        recent_toasts,
+        etw_status: etw.status(),
+    }
+}
+
+
+#[tauri::command]
+fn quarantine_family(
+    state: State<'_, AppState>,
+    file_path: String,
+    classification_label: String,
+    severity: SeverityLevel,
+    description: String,
+    related_paths: Vec<String>,
+) -> Result<scanner_core::lineage::FamilyQuarantineResult, String> {
+    let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
+    let res = scanner_core::lineage::quarantine_family(
+        &vault,
+        &file_path,
+        &classification_label,
+        severity,
+        &description,
+        &related_paths,
+    )?;
+    if let Ok(store) = ScanHistoryStore::new(&state.data_dir) {
+        for e in &res.entries {
+            let _ = store.mark_quarantined(&e.original_path, Some(e.id.clone()));
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn restore_family(
+    state: State<'_, AppState>,
+    family_group_id: String,
+) -> Result<scanner_core::lineage::FamilyRestoreResult, String> {
+    let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
+    let res = scanner_core::lineage::restore_family(&vault, &family_group_id)?;
+    if let Ok(store) = ScanHistoryStore::new(&state.data_dir) {
+        for r in &res.restored {
+            let _ = store.mark_quarantined(&r.restored_path, None);
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn get_watch_status(state: State<'_, AppState>) -> WatchStatus {
+    build_watch_status(&state.data_dir, &state.etw)
+}
+
+#[tauri::command]
+fn set_watch_mode(state: State<'_, AppState>, enabled: bool) -> Result<WatchStatus, String> {
+    let store = SettingsStore::new(&state.data_dir).map_err(|e| e.to_string())?;
+    let s = store
+        .set_watch_mode(Some(enabled))
+        .map_err(|e| e.to_string())?;
+    state.etw.reconcile(&s, &state.data_dir, &state.vault_dir);
+    Ok(build_watch_status(&state.data_dir, &state.etw))
+}
+
+#[tauri::command]
+fn set_watch_paused(state: State<'_, AppState>, paused: bool) -> Result<WatchStatus, String> {
+    let store = SettingsStore::new(&state.data_dir).map_err(|e| e.to_string())?;
+    let s = store
+        .update(|s| s.watch_paused = paused)
+        .map_err(|e| e.to_string())?;
+    state.etw.reconcile(&s, &state.data_dir, &state.vault_dir);
+    Ok(build_watch_status(&state.data_dir, &state.etw))
+}
+
+#[tauri::command]
+fn set_start_in_tray(state: State<'_, AppState>, enabled: bool) -> Result<WatchStatus, String> {
+    set_start_in_tray_at_signin(enabled)?;
+    let store = SettingsStore::new(&state.data_dir).map_err(|e| e.to_string())?;
+    store
+        .update(|s| s.start_in_tray_at_signin = enabled)
+        .map_err(|e| e.to_string())?;
+    Ok(build_watch_status(&state.data_dir, &state.etw))
+}
+
+#[tauri::command]
+fn relaunch_vigil_as_admin(app: AppHandle) -> Result<(), String> {
+    relaunch_as_admin()?;
+    app.state::<AppState>().explicit_quit.store(true, Ordering::SeqCst);
+    app.exit(0);
+    Ok(())
+}
+
+/// Recreates the main WebView2 window on demand if it was destroyed when closing to the tray.
+fn ensure_main_window(app: &AppHandle, focus_threat_id: Option<&str>) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        if let Some(tid) = focus_threat_id {
+            let _ = win.emit("open-threat", tid);
+        }
+        return;
+    }
+    if let Ok(win) = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Vigil")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(960.0, 640.0)
+        .build()
+    {
+        let _ = win.set_focus();
+        if let Some(tid) = focus_threat_id {
+            let _ = win.emit("open-threat", tid);
+        }
+    }
+}
+
+/// Passive OS-native file watcher (ReadDirectoryChangesW via notify crate) with 2s debounce.
+/// Zero polling, ~0% idle CPU, hashes only on change, alerts silently only on real findings.
+fn spawn_passive_watch_loop(app: AppHandle, data_dir: PathBuf, vault_dir: PathBuf, etw: Arc<EtwConsumerController>) {
+    std::thread::spawn(move || {
+        use notify::{Config, RecommendedWatcher, RecursiveMode, Watcher};
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+
+        let (tx, rx) = channel();
+        let mut watcher = match RecommendedWatcher::new(tx, Config::default()) {
+            Ok(w) => w,
+            Err(_) => return,
+        };
+        let mut currently_watched: Vec<PathBuf> = Vec::new();
+        let mut debouncer = EventDebouncer::new(Duration::from_secs(2));
+        let app_for_toast = app.clone();
+        etw.set_toast_callback(Arc::new(move |toast: ToastRecord| {
+            let _ = app_for_toast
+                .notification()
+                .builder()
+                .title(&toast.title)
+                .body(&toast.body)
+                .show();
+        }));
+
+        loop {
+            let settings = SettingsStore::new(&data_dir)
+                .and_then(|s| s.load())
+                .unwrap_or_default();
+
+            etw.reconcile(&settings, &data_dir, &vault_dir);
+
+            if settings.watch_mode_enabled && !settings.watch_paused {
+                let desired: Vec<PathBuf> = if settings.watch_folders.is_empty() {
+                    default_watch_folders(None).into_iter().map(PathBuf::from).collect()
+                } else {
+                    settings.watch_folders.iter().map(PathBuf::from).collect()
+                };
+                if desired != currently_watched {
+                    for old in &currently_watched {
+                        let _ = watcher.unwatch(old);
+                    }
+                    currently_watched.clear();
+                    for p in desired {
+                        if p.exists() && watcher.watch(&p, RecursiveMode::NonRecursive).is_ok() {
+                            currently_watched.push(p);
+                        }
+                    }
+                }
+
+                // Drain notify events with a short timeout to flush debounced items
+                while let Ok(Ok(ev)) = rx.recv_timeout(Duration::from_millis(500)) {
+                    for path in ev.paths {
+                        debouncer.record(path, Instant::now());
+                    }
+                }
+
+                let ready = debouncer.drain_ready(Instant::now());
+                if !ready.is_empty() {
+                    let yara = YaraEngine::load_from_folders(&settings.yara_rule_folders);
+                    for p in ready {
+                        let dets = handle_watched_file_event(&p, &data_dir, Some(&yara));
+                        for det in dets {
+                            if should_emit_toast(det.severity, settings.watch_toast_min_severity) {
+                                let toast = ToastRecord {
+                                    id: uuid::Uuid::new_v4().to_string(),
+                                    timestamp: Utc::now().to_rfc3339(),
+                                    severity: det.severity,
+                                    title: format!("Vigil: {} - {}", det.classification.confidence_band, det.file_name),
+                                    body: det.description.clone(),
+                                    threat_id: Some(det.id.clone()),
+                                    quarantine_id: det.quarantine_id.clone(),
+                                    actions: vec!["Open".to_string()],
+                                };
+                                if let Ok(ts) = ToastHistoryStore::new(&data_dir) {
+                                    let _ = ts.record(toast.clone());
+                                }
+                                // Silent native Windows toast (no sound, no nag)
+                                let _ = app
+                                    .notification()
+                                    .builder()
+                                    .title(&toast.title)
+                                    .body(&toast.body)
+                                    .show();
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Sentry OFF or paused: unwatch everything so CPU stays at 0%
+                for old in currently_watched.drain(..) {
+                    let _ = watcher.unwatch(&old);
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        }
+    });
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .manage(AppState::new())
+        .setup(|app| {
+            let open_item = MenuItem::with_id(app, "open", "Open Vigil", true, None::<&str>)?;
+            let pause_item =
+                MenuItem::with_id(app, "pause", "Pause / Resume Sentry", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit Vigil", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&open_item, &pause_item, &quit_item])?;
+
+            let _tray = TrayIconBuilder::new()
+                .menu(&menu)
+                .tooltip("Vigil")
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "open" => ensure_main_window(app, None),
+                    "pause" => {
+                        let st = app.state::<AppState>();
+                        if let Ok(store) = SettingsStore::new(&st.data_dir) {
+                            let _ = store.update(|s| s.watch_paused = !s.watch_paused);
+                        }
+                    }
+                    "quit" => {
+                        let st = app.state::<AppState>();
+                        st.etw.shutdown();
+                        st.explicit_quit.store(true, Ordering::SeqCst);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .build(app)?;
+
+            let st = app.state::<AppState>();
+            let data_dir = st.data_dir.clone();
+            let vault_dir = st.vault_dir.clone();
+            let etw = Arc::clone(&st.etw);
+            spawn_passive_watch_loop(app.handle().clone(), data_dir, vault_dir, etw);
+            Ok(())
+        })
+        .on_window_event(|_window, event| {
+            // Do NOT prevent_close: when Sentry is ON, let the main WebView2 window
+            // destroy completely to release WebView2 RAM (~15-40 MB background footprint).
+            // RunEvent::ExitRequested below keeps the tray process alive until explicit Quit.
+            if let WindowEvent::CloseRequested { .. } = event {}
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_default_scan_targets,
+            start_scan,
+            cancel_scan,
+            get_scan_history,
+            get_scan_by_id,
+            get_startup_audit,
+            quarantine_threat,
+            list_quarantined,
+            restore_quarantined,
+            quarantine_family,
+            restore_family,
+            inspect_resource_access,
+            get_settings,
+            save_settings,
+            get_yara_status,
+            list_allowlist,
+            add_allowlist,
+            remove_allowlist,
+            keep_safe_update_baseline,
+            update_allowlist_behavior_profile,
+            start_allowlist_learning_mode,
+            lookup_reputation,
+            export_report_file,
+            list_schedules,
+            get_due_schedules,
+            create_schedule,
+            toggle_schedule_task,
+            delete_schedule,
+            record_schedule_run,
+            get_loldrivers_status,
+            update_loldrivers,
+            get_watch_status,
+            set_watch_mode,
+            set_watch_paused,
+            set_start_in_tray,
+            relaunch_vigil_as_admin,
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building Vigil Tauri application");
+
+    app.run(|app_handle, event| {
+        if let RunEvent::ExitRequested { api, .. } = event {
+            let st = app_handle.state::<AppState>();
+            if !st.explicit_quit.load(Ordering::SeqCst) {
+                let watch_on = SettingsStore::new(&st.data_dir)
+                    .and_then(|s| s.load())
+                    .map(|s| s.watch_mode_enabled)
+                    .unwrap_or(false);
+                if watch_on {
+                    // Window is already destroyed (WebView2 memory freed); keep tray alive.
+                    api.prevent_exit();
+                    return;
+                }
+            }
+            st.etw.shutdown();
+        } else if let RunEvent::Exit = event {
+            app_handle.state::<AppState>().etw.shutdown();
+        }
+    });
+}

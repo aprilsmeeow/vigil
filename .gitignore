@@ -1,0 +1,25 @@
+# Build output
+target/
+dist/
+node_modules/
+src-tauri/gen/
+src-tauri/target/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# Local-only development, preview, and test files
+/preview-sandbox/
+/preview-rules/
+/preview-data/
+/tests/
+/scripts/
+/scanner-core/src/bin/preview_server.rs
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,25 @@
+[package]
+name = "vigil"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vigil — Windows 11 25H2 malware, cheat-loader, and obfuscation scanner (on-demand by default; optional passive Sentry mode)"
+
+[lib]
+name = "vigil_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+scanner-core = { path = "../scanner-core" }
+notify = "6"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+directories = "5"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4"] }

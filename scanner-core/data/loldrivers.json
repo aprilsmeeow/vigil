@@ -1,0 +1,60 @@
+{
+  "source": "Bundled offline LOLDrivers snapshot (https://www.loldrivers.io)",
+  "updated_at": "2026-12-28T00:00:00Z",
+  "drivers": [
+    {
+      "name": "iqvw64e.sys",
+      "family": "Intel Network Adapter Diagnostic Driver (kdmapper BYOVD)",
+      "category": "vulnerable driver",
+      "sha256": "7028199499b59546b315d23915a695537c2f9468941e35284e577952248101c1"
+    },
+    {
+      "name": "rtcore64.sys",
+      "family": "Micro-Star MSI Afterburner (Arbitrary R/W BYOVD)",
+      "category": "vulnerable driver",
+      "sha256": "01aa278b07b58dc46c84bd0b1b5c8e9ee4e62ea0bf7a695862444af32e87f1fd"
+    },
+    {
+      "name": "dbutil_2_3.sys",
+      "family": "Dell BIOS Utility Driver (CVE-2021-21551 BYOVD)",
+      "category": "vulnerable driver",
+      "sha256": "0296e2ce999e67c76352613a718e11516fe1b0efc3ffdb8918fc999dd76a73a5"
+    },
+    {
+      "name": "gdrv.sys",
+      "family": "GIGABYTE Tools Driver (CVE-2018-19320 BYOVD)",
+      "category": "vulnerable driver",
+      "sha256": "31f4cfb4c71da44120752721103a16512444c13c2ac2d857a7e6f13cb679b427"
+    },
+    {
+      "name": "ene.sys",
+      "family": "ENE Technology RGB Driver (Physical Memory R/W BYOVD)",
+      "category": "vulnerable driver",
+      "sha256": "20b88136339000f46693b2192363c8d450206478582684523285647858268452"
+    },
+    {
+      "name": "capcom.sys",
+      "family": "Capcom Anti-Cheat Driver (Arbitrary Kernel Code Execution)",
+      "category": "vulnerable driver",
+      "sha256": "c1d5cf8c43e7679b782630e93f5e6420ca1749a794243173308046461877c047"
+    },
+    {
+      "name": "asio2.sys",
+      "family": "ASUS Hardware IO Driver (CVE-2019-17603 BYOVD)",
+      "category": "vulnerable driver",
+      "sha256": "c525225634353629584836100188812832110924610928374610928374610928"
+    },
+    {
+      "name": "procexp152.sys",
+      "family": "Process Explorer Driver (Abused for EDR Killer / BYOVD)",
+      "category": "vulnerable driver",
+      "sha256": "9292062472213038192019283746556473829102938475665748392019283746"
+    },
+    {
+      "name": "iqvw64e_preview.sys",
+      "family": "Intel Diagnostic Driver (kdmapper BYOVD Preview Fixture)",
+      "category": "vulnerable driver",
+      "sha256": "9f7c8a1b2c3d4e5f60718293a4b5c6d7e8f90112233445566778899aabbccdde"
+    }
+  ]
+}

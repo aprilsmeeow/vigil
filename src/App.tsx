@@ -1,0 +1,512 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  LayoutDashboard,
+  ShieldAlert,
+  Layers,
+
+  CalendarClock,
+  FileBarChart2,
+  Settings,
+} from "lucide-react";
+import {
+  addAllowlist,
+  cancelScan,
+  createSchedule,
+  deleteSchedule,
+  getDefaultScanTargets,
+  getDueSchedules,
+  getScanHistory,
+  getStartupAudit,
+  keepSafeUpdateBaseline,
+  listQuarantined,
+  removeAllowlist,
+  listSchedules,
+  onScanComplete,
+  onScanProgress,
+  pickScanFolder,
+  quarantineThreat,
+  quarantineFamily,
+  restoreFamily,
+  recordScheduleRun,
+  restoreQuarantined,
+  startScan,
+  toggleScheduleTask,
+} from "./api";
+import { sentryController, useSentry } from "./sentry";
+import type {
+  DefaultTargetsResponse,
+  Detection,
+  QuarantineEntry,
+  ScanMode,
+  ScanProgress,
+  ScanRecord,
+  ScanSchedule,
+  ScheduleFrequency,
+  StartupItem,
+  ToastRecord,
+} from "./types";
+import { VigilLogo } from "./components/VigilLogo";
+import { SentryEye } from "./components/SentryEye";
+import { DashboardView } from "./components/DashboardView";
+import { ThreatsView } from "./components/ThreatsView";
+import { ClassificationView } from "./components/ClassificationView";
+import { SchedulingView } from "./components/SchedulingView";
+import { ReportsView } from "./components/ReportsView";
+import { ResourceAccessDrawer } from "./components/ResourceAccessDrawer";
+import { SettingsDrawer } from "./components/SettingsDrawer";
+import { ToastHost } from "./components/ToastHost";
+import { WatchView } from "./components/WatchView";
+
+type NavView = "dashboard" | "threats" | "watch" | "classification" | "scheduling" | "reports";
+
+export function App() {
+  const [view, setView] = useState<NavView>("dashboard");
+  const [scanMode, setScanMode] = useState<ScanMode>("quick");
+  const [includeMemoryScan, setIncludeMemoryScan] = useState(true);
+  const [includeDriverAudit, setIncludeDriverAudit] = useState(true);
+  const [customPath, setCustomPath] = useState("");
+  const [activeToast, setActiveToast] = useState<ToastRecord | null>(null);
+  const [isScanning, setIsScanning] = useState(false);
+  const [progress, setProgress] = useState<ScanProgress | null>(null);
+  const [history, setHistory] = useState<ScanRecord[]>([]);
+  const [selectedScanId, setSelectedScanId] = useState<string | null>(null);
+  const [quarantinedItems, setQuarantinedItems] = useState<QuarantineEntry[]>([]);
+  const [defaultTargets, setDefaultTargets] = useState<DefaultTargetsResponse | null>(null);
+  const [startupItems, setStartupItems] = useState<StartupItem[]>([]);
+  const [schedules, setSchedules] = useState<ScanSchedule[]>([]);
+  const [dueSchedules, setDueSchedules] = useState<ScanSchedule[]>([]);
+  const [, setActiveScheduleRunId] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [drawerDetection, setDrawerDetection] = useState<Detection | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const sentry = useSentry();
+  const sentryOn = sentry.enabled;
+  const sentryPaused = sentry.paused;
+
+  const refreshPersistence = async () => {
+    try {
+      void sentryController.refresh();
+      const [hist, vault, scheds, due] = await Promise.all([
+        getScanHistory(),
+        listQuarantined(),
+        listSchedules(),
+        getDueSchedules(),
+      ]);
+      setHistory(hist);
+      setQuarantinedItems(vault);
+      setSchedules(scheds);
+      setDueSchedules(due);
+      setSelectedScanId((prev) => prev ?? hist[0]?.id ?? null);
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  };
+
+  const refreshStartup = async () => {
+    try {
+      const items = await getStartupAudit();
+      setStartupItems(items);
+    } catch {
+      // non-fatal
+    }
+  };
+
+  useEffect(() => {
+    getDefaultScanTargets().then(setDefaultTargets).catch(() => {});
+    void refreshPersistence();
+    void refreshStartup();
+
+    let unlistenProgress: (() => void) | undefined;
+    let unlistenComplete: (() => void) | undefined;
+
+    onScanProgress((p) => {
+      setProgress(p);
+    }).then((fn) => {
+      unlistenProgress = fn;
+    });
+
+    onScanComplete((record) => {
+      setIsScanning(false);
+      setHistory((prev) => [record, ...prev.filter((r) => r.id !== record.id)]);
+      setSelectedScanId(record.id);
+      if (record.startup_audit && record.startup_audit.length > 0) {
+        setStartupItems(record.startup_audit);
+      }
+      setActiveScheduleRunId((schedId) => {
+        if (schedId) {
+          void recordScheduleRun(
+            schedId,
+            `${record.files_scanned} files scanned · ${record.threats_found} threat(s) found`
+          ).then(() => refreshPersistence());
+        }
+        return null;
+      });
+    }).then((fn) => {
+      unlistenComplete = fn;
+    });
+
+    return () => {
+      unlistenProgress?.();
+      unlistenComplete?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    void sentryController.refresh();
+    const refresh = () => void sentryController.refresh();
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [view]);
+
+  const activeScan = useMemo(() => {
+    if (!selectedScanId) return history[0] ?? null;
+    return history.find((s) => s.id === selectedScanId) ?? history[0] ?? null;
+  }, [history, selectedScanId]);
+
+  const activeThreatsCount = activeScan?.detections.length ?? 0;
+
+  const handlePickFolder = async () => {
+    try {
+      const chosen = await pickScanFolder();
+      if (chosen) {
+        setCustomPath(chosen);
+        setScanMode("custom");
+      }
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  };
+
+  const launchScan = async (mode: ScanMode, path?: string, scheduleId?: string) => {
+    setErrorMessage(null);
+    setProgress(null);
+    setIsScanning(true);
+    setActiveScheduleRunId(scheduleId ?? null);
+    try {
+      await startScan(mode, mode === "custom" ? path : undefined);
+    } catch (err) {
+      setIsScanning(false);
+      setActiveScheduleRunId(null);
+      setErrorMessage(String(err));
+    }
+  };
+
+  const handleStartScan = async () => {
+    await launchScan(scanMode, customPath);
+  };
+
+  const handleCancelScan = async () => {
+    try {
+      await cancelScan();
+    } catch (err) {
+      setErrorMessage(String(err));
+    }
+  };
+
+  const handleSelectScan = (scan: ScanRecord) => {
+    setSelectedScanId(scan.id);
+    setView("threats");
+  };
+
+  const handleQuarantine = async (det: Detection) => {
+    const label = det.classification.family
+      ? `${det.classification.kind} (${det.classification.family})`
+      : det.classification.kind;
+    // Quarantining a detection inside an archive quarantines the whole outer archive
+    const targetPath = det.archive_path ?? det.file_path;
+    await quarantineThreat({
+      filePath: targetPath,
+      classificationLabel: label,
+      severity: det.severity,
+      description: det.description,
+    });
+    await refreshPersistence();
+  };
+
+  const handleQuarantineFamily = async (det: Detection, relatedPaths: string[]) => {
+    const label = det.classification.family
+      ? `${det.classification.kind} (${det.classification.family})`
+      : det.classification.kind;
+    await quarantineFamily({
+      filePath: det.archive_path ?? det.file_path,
+      classificationLabel: label,
+      severity: det.severity,
+      description: det.description,
+      relatedPaths,
+    });
+    await refreshPersistence();
+  };
+
+  const handleRestoreFamily = async (familyGroupId: string) => {
+    const res = await restoreFamily(familyGroupId);
+    await refreshPersistence();
+    return res.restored.length;
+  };
+
+  const handleRestore = async (id: string) => {
+    await restoreQuarantined(id);
+    await refreshPersistence();
+  };
+
+  const handleKeepSafeBaseline = async (allowlistId: string) => {
+    await keepSafeUpdateBaseline(allowlistId);
+    await refreshPersistence();
+  };
+
+  const handleRemoveFromSafeList = async (allowlistId: string) => {
+    await removeAllowlist(allowlistId);
+    await refreshPersistence();
+  };
+
+  const handleMarkSafe = async (det: Detection, includePath: boolean) => {
+    await addAllowlist({
+      sha256: det.sha256,
+      path: includePath ? det.file_path : null,
+      fileName: det.file_name,
+      reason: "Marked safe by user",
+    });
+    await refreshPersistence();
+  };
+
+  const handleCreateSchedule = async (params: {
+    name: string;
+    frequency: ScheduleFrequency;
+    time_hhmm: string;
+    day_of_week: number | null;
+    day_of_month: number | null;
+    scan_mode: ScanMode;
+    custom_path: string | null;
+    launch_at_scheduled_time: boolean;
+  }) => {
+    await createSchedule(params);
+    await refreshPersistence();
+  };
+
+  const handleToggleScheduleTask = async (id: string, enable: boolean) => {
+    await toggleScheduleTask(id, enable);
+    await refreshPersistence();
+  };
+
+  const handleDeleteSchedule = async (id: string) => {
+    await deleteSchedule(id);
+    await refreshPersistence();
+  };
+
+  const handleRunScheduleNow = async (s: ScanSchedule) => {
+    setDueSchedules((prev) => prev.filter((d) => d.id !== s.id));
+    setView("dashboard");
+    const m = (s.scan_mode === "quick" || s.scan_mode === "full" || s.scan_mode === "custom"
+      ? s.scan_mode
+      : "quick") as ScanMode;
+    setScanMode(m);
+    if (s.custom_path) setCustomPath(s.custom_path);
+    await launchScan(m, s.custom_path ?? undefined, s.id);
+  };
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <VigilLogo size={36} />
+          <div>
+            <div className="brand-name">Vigil</div>
+            <div className="brand-tagline">On-Demand &amp; Sentry</div>
+          </div>
+        </div>
+
+        <nav className="nav-list">
+          <button
+            className={view === "dashboard" ? "nav-item active" : "nav-item"}
+            onClick={() => setView("dashboard")}
+          >
+            <LayoutDashboard size={17} />
+            <span>Dashboard</span>
+          </button>
+
+          <button
+            className={view === "threats" ? "nav-item active" : "nav-item"}
+            onClick={() => setView("threats")}
+          >
+            <ShieldAlert size={17} />
+            <span>Threats</span>
+            {activeThreatsCount > 0 && <span className="nav-badge">{activeThreatsCount}</span>}
+          </button>
+
+          <button
+            className={
+              "nav-item nav-sentry " + (sentryOn ? "sentry-on" : "sentry-off") + (view === "watch" ? " active" : "")
+            }
+            onClick={() => setView("watch")}
+            title={sentryOn ? "Sentry is on" : "Sentry is off"}
+            data-sentry={sentryOn ? "on" : "off"}
+          >
+            <span className="nav-sentry-bg" aria-hidden="true" />
+            <SentryEye active={sentryOn} size={18} />
+            <span>Sentry</span>
+            <span className="nav-sentry-state" aria-hidden="true" />
+          </button>
+
+          <button
+            className={view === "classification" ? "nav-item active" : "nav-item"}
+            onClick={() => setView("classification")}
+          >
+            <Layers size={17} />
+            <span>Classification</span>
+          </button>
+
+          <button
+            className={view === "scheduling" ? "nav-item active" : "nav-item"}
+            onClick={() => setView("scheduling")}
+          >
+            <CalendarClock size={17} />
+            <span>Scheduling</span>
+            {dueSchedules.length > 0 && <span className="nav-badge">{dueSchedules.length}</span>}
+          </button>
+
+          <button
+            className={view === "reports" ? "nav-item active" : "nav-item"}
+            onClick={() => setView("reports")}
+          >
+            <FileBarChart2 size={17} />
+            <span>Reports</span>
+          </button>
+        </nav>
+
+        <div className="sidebar-footer">
+          <button className="nav-item settings-btn" onClick={() => setSettingsOpen(true)}>
+            <Settings size={17} />
+            <span>Settings</span>
+          </button>
+
+          <div className={sentryOn && !sentryPaused ? "scope-card scope-card-sentry" : "scope-card"}>
+            <div className="scope-title">
+              {sentryOn
+                ? sentryPaused
+                  ? "Sentry Paused"
+                  : "Sentry Active · Observe Only"
+                : "Sentry off — zero background footprint"}
+            </div>
+            <ul>
+              <li>
+                {sentryOn && !sentryPaused
+                  ? "Sentry active: observes, never blocks"
+                  : sentryOn
+                  ? "Optional Sentry: observes, never blocks"
+                  : "On-demand scans only"}
+              </li>
+              <li>No kernel driver or service</li>
+              <li>No install/download blocking</li>
+              <li>Reversible quarantine only</li>
+            </ul>
+          </div>
+        </div>
+      </aside>
+
+      <main className="main-content">
+        <div className="view-anim" key={view}>
+        {view === "dashboard" && (
+          <DashboardView
+            scanMode={scanMode}
+            setScanMode={setScanMode}
+            includeMemoryScan={includeMemoryScan}
+            setIncludeMemoryScan={setIncludeMemoryScan}
+            includeDriverAudit={includeDriverAudit}
+            setIncludeDriverAudit={setIncludeDriverAudit}
+            customPath={customPath}
+            setCustomPath={setCustomPath}
+            onPickFolder={handlePickFolder}
+            onStartScan={handleStartScan}
+            onCancelScan={handleCancelScan}
+            isScanning={isScanning}
+            progress={progress}
+            history={history}
+            selectedScanId={selectedScanId}
+            onSelectScan={handleSelectScan}
+            defaultTargets={defaultTargets}
+            errorMessage={errorMessage}
+            startupItems={startupItems}
+            onRefreshStartup={refreshStartup}
+            dueSchedules={dueSchedules}
+            onRunDueSchedule={handleRunScheduleNow}
+            onDismissDue={(id) => setDueSchedules((prev) => prev.filter((d) => d.id !== id))}
+            sentryEnabled={sentryOn}
+            sentryPaused={sentryPaused}
+          />
+        )}
+
+        {view === "threats" && (
+          <ThreatsView
+            activeScan={activeScan}
+            quarantinedItems={quarantinedItems}
+            onQuarantine={handleQuarantine}
+            onRestore={handleRestore}
+            onMarkSafe={handleMarkSafe}
+            onKeepSafeBaseline={handleKeepSafeBaseline}
+            onRemoveFromSafeList={handleRemoveFromSafeList}
+            onInspectResources={setDrawerDetection}
+            onQuarantineFamily={handleQuarantineFamily}
+            onRestoreFamily={handleRestoreFamily}
+          />
+        )}
+
+        {view === "watch" && (
+          <WatchView
+            onChanged={() => void refreshPersistence()}
+            onWatchToast={(t) => setActiveToast(t)}
+          />
+        )}
+
+        {view === "classification" && (
+          <ClassificationView
+            activeScan={activeScan}
+            onInspectResources={setDrawerDetection}
+          />
+        )}
+
+        {view === "scheduling" && (
+          <SchedulingView
+            schedules={schedules}
+            isScanning={isScanning}
+            onCreateSchedule={handleCreateSchedule}
+            onToggleTask={handleToggleScheduleTask}
+            onDeleteSchedule={handleDeleteSchedule}
+            onRunNow={handleRunScheduleNow}
+          />
+        )}
+
+        {view === "reports" && (
+          <ReportsView history={history} onInspectScan={handleSelectScan} />
+        )}
+        </div>
+      </main>
+
+      <ResourceAccessDrawer
+        detection={drawerDetection}
+        onClose={() => setDrawerDetection(null)}
+      />
+
+      <SettingsDrawer
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        onChanged={() => void refreshPersistence()}
+        onOpenWatch={() => setView("watch")}
+      />
+
+      <ToastHost
+        toast={activeToast}
+        onOpenThreat={() => {
+          setSettingsOpen(false);
+          setView("threats");
+          setActiveToast(null);
+        }}
+        onRestore={async (id) => {
+          await handleRestore(id);
+          setActiveToast(null);
+        }}
+        onDismiss={() => setActiveToast(null)}
+      />
+    </div>
+  );
+}
+
+export default App;

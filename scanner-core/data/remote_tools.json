@@ -1,0 +1,233 @@
+{
+  "version": 1,
+  "note": "Bundled list of remote-desktop / remote-access tools and known RAT names used by Sentry Guard Everything. Matching is by process/file name, company/product strings, or SHA-256 when listed. Observational only.",
+  "remote_desktop_tools": [
+    {
+      "name": "AnyDesk",
+      "names": [
+        "anydesk.exe",
+        "anydesk"
+      ],
+      "markers": [
+        "anydesk"
+      ]
+    },
+    {
+      "name": "TeamViewer",
+      "names": [
+        "teamviewer.exe",
+        "teamviewer_service.exe",
+        "teamviewer_desktop.exe",
+        "tv_w32.exe",
+        "tv_x64.exe"
+      ],
+      "markers": [
+        "teamviewer"
+      ]
+    },
+    {
+      "name": "RustDesk",
+      "names": [
+        "rustdesk.exe"
+      ],
+      "markers": [
+        "rustdesk"
+      ]
+    },
+    {
+      "name": "ScreenConnect",
+      "names": [
+        "screenconnect.clientservice.exe",
+        "screenconnect.windowsclient.exe",
+        "screenconnect.windowsbackstageShell.exe"
+      ],
+      "markers": [
+        "screenconnect",
+        "connectwise control"
+      ]
+    },
+    {
+      "name": "Atera",
+      "names": [
+        "ateraagent.exe",
+        "agentpackageatera.exe"
+      ],
+      "markers": [
+        "atera networks",
+        "ateraagent"
+      ]
+    },
+    {
+      "name": "NetSupport Manager",
+      "names": [
+        "client32.exe",
+        "pcictlui.exe"
+      ],
+      "markers": [
+        "netsupport"
+      ]
+    },
+    {
+      "name": "Splashtop",
+      "names": [
+        "srserver.exe",
+        "strwinclt.exe"
+      ],
+      "markers": [
+        "splashtop"
+      ]
+    },
+    {
+      "name": "Remote Utilities",
+      "names": [
+        "rutserv.exe",
+        "rfusclient.exe"
+      ],
+      "markers": [
+        "remote utilities"
+      ]
+    },
+    {
+      "name": "Ammyy Admin",
+      "names": [
+        "aa_v3.exe",
+        "ammyy.exe"
+      ],
+      "markers": [
+        "ammyy"
+      ]
+    }
+  ],
+  "known_rats": [
+    {
+      "name": "Remcos RAT",
+      "names": [
+        "remcos.exe"
+      ],
+      "markers": [
+        "remcos"
+      ]
+    },
+    {
+      "name": "AsyncRAT",
+      "names": [
+        "asyncrat.exe"
+      ],
+      "markers": [
+        "asyncrat"
+      ]
+    },
+    {
+      "name": "QuasarRAT",
+      "names": [
+        "quasar.exe",
+        "quasarrat.exe"
+      ],
+      "markers": [
+        "quasar client",
+        "quasarrat"
+      ]
+    },
+    {
+      "name": "NanoCore RAT",
+      "names": [
+        "nanocore.exe"
+      ],
+      "markers": [
+        "nanocore"
+      ]
+    },
+    {
+      "name": "DarkComet",
+      "names": [
+        "darkcomet.exe"
+      ],
+      "markers": [
+        "darkcomet"
+      ]
+    },
+    {
+      "name": "njRAT",
+      "names": [
+        "njrat.exe"
+      ],
+      "markers": [
+        "njrat"
+      ]
+    },
+    {
+      "name": "XWorm",
+      "names": [
+        "xworm.exe"
+      ],
+      "markers": [
+        "xworm"
+      ]
+    },
+    {
+      "name": "DcRat",
+      "names": [
+        "dcrat.exe"
+      ],
+      "markers": [
+        "dcrat"
+      ]
+    },
+    {
+      "name": "Warzone RAT (Ave Maria)",
+      "names": [
+        "warzone.exe",
+        "avemaria.exe"
+      ],
+      "markers": [
+        "warzone rat"
+      ]
+    },
+    {
+      "name": "Orcus RAT",
+      "names": [
+        "orcus.exe"
+      ],
+      "markers": [
+        "orcus rat"
+      ]
+    },
+    {
+      "name": "NetWire",
+      "names": [
+        "netwire.exe"
+      ],
+      "markers": [
+        "netwire"
+      ]
+    },
+    {
+      "name": "Gh0st RAT",
+      "names": [
+        "gh0st.exe"
+      ],
+      "markers": [
+        "gh0st"
+      ]
+    },
+    {
+      "name": "LimeRAT",
+      "names": [
+        "limerat.exe"
+      ],
+      "markers": [
+        "limerat"
+      ]
+    },
+    {
+      "name": "VenomRAT",
+      "names": [
+        "venomrat.exe"
+      ],
+      "markers": [
+        "venomrat"
+      ]
+    }
+  ],
+  "sha256": []
+}
