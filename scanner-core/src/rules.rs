@@ -357,6 +357,9 @@ pub fn analyze_in_context(path: &Path, location: &Path, data: &[u8], yara: Optio
     };
     let f = &facts;
     let cheat_ctx = is_cheat_context(&loc);
+    // A Java runtime's own libraries (e.g. attach.dll, which loads Java agents into a JVM)
+    // legitimately use the remote-thread APIs; don't score them as injectors.
+    let java_runtime_lib = is_pe && path.is_file() && crate::java_runtime::is_java_runtime_library(path, data);
 
     // --- A. Packer / Obfuscator Detection ---
     if let Some(ref pe) = pe_info {
@@ -456,7 +459,9 @@ pub fn analyze_in_context(path: &Path, location: &Path, data: &[u8], yara: Optio
             cheat_score += 35;
             cheat_indicators.push(format!("Targets game / anti-cheat processes: {}", matched_games.join(", ")));
         }
-        if injection_chain {
+        if injection_chain && java_runtime_lib {
+            // Recognized Java runtime library in a JDK/JRE layout: no injection scoring.
+        } else if injection_chain {
             behavior_tags.push(BehaviorTag {
                 tag: "process_injection",
                 risk_points: 75,
@@ -473,7 +478,7 @@ pub fn analyze_in_context(path: &Path, location: &Path, data: &[u8], yara: Optio
                 mal_indicators.push("Remote process injection API chain (OpenProcess + VirtualAllocEx + WriteProcessMemory + CreateRemoteThread)".to_string());
                 mal_family = Some("Process Injector / Trojan".to_string());
             }
-        } else if partial_mem_access && cheat_hint {
+        } else if partial_mem_access && cheat_hint && !java_runtime_lib {
             cheat_score += 25;
             cheat_indicators.push("Cross-process memory manipulation APIs (OpenProcess + Read/WriteProcessMemory)".to_string());
             behavior_tags.push(BehaviorTag { tag: "process_memory_tampering", risk_points: 55, detail: "Reads or writes another process's virtual memory".to_string() });

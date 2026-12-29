@@ -10,6 +10,7 @@ pub mod elevation;
 pub mod etw;
 pub mod forensics;
 pub mod integrity;
+pub mod java_runtime;
 pub mod remediation;
 pub mod memory;
 pub mod watch;
