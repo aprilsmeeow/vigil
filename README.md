@@ -4,6 +4,8 @@
 
 Vigil is an open-source (GPL-3.0) malware and cheat-loader scanner for Windows 11. It scans on-demand by default with zero background footprint, never installs a kernel driver, never blocks your downloads or game installs, and never deletes anything automatically. Quarantine moves files to a reversible vault. A file is deleted permanently only when you click **Delete permanently** and confirm.
 
+**Compatibility:** Supports Windows 11 23H2, 24H2, 25H2 and 26H2. Linux and macOS are not supported.
+
 ## What it does
 
 - **Cheat-aware verdicts:** Plain cheats and loaders get a calm **"Cheat, looks clean"** label (no red alerts or pop-ups). Loaders only escalate to **Suspicious** or **Harmful** (with the specific reason shown) when they exhibit harmful traits.
