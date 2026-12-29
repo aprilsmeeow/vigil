@@ -715,6 +715,10 @@ export interface UpdateCheck {
   update_available: boolean;
   release_url: string;
   notes_excerpt: string;
+  /** Change bullets from the release notes, plain text. Empty if the notes have no changes section. */
+  notes_changes?: string[];
+  /** Change bullets not included in notes_changes. */
+  notes_more?: number;
   checksum_available: boolean;
   setup_name: string | null;
 }

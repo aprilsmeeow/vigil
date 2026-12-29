@@ -130,7 +130,16 @@ export function UpdateSetting() {
           ) : (
             <>
               <div className="update-new">Vigil {check.latest_version} is available.</div>
-              {check.notes_excerpt && <p className="update-notes">{check.notes_excerpt}</p>}
+              {check.notes_changes && check.notes_changes.length > 0 ? (
+                <ul className="update-changes">
+                  {check.notes_changes.map((c, i) => (
+                    <li key={i}>{c}</li>
+                  ))}
+                  {(check.notes_more ?? 0) > 0 && <li className="update-changes-more">+{check.notes_more} more</li>}
+                </ul>
+              ) : (
+                check.notes_excerpt && <p className="update-notes">{check.notes_excerpt}</p>
+              )}
               <div className="update-actions">
                 {check.checksum_available && phase === "checked" && (
                   <button className="btn btn-primary btn-sm" onClick={() => void runDownload()}>

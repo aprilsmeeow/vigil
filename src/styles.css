@@ -2771,6 +2771,10 @@ input[type="checkbox"]:focus-visible {
 .update-result { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 12px; }
 .update-new { font-weight: 600; font-size: 13px; }
 .update-notes { margin: 4px 0 0; line-height: 1.45; color: var(--text-secondary); }
+.update-changes { margin: 6px 0 0; padding-left: 18px; line-height: 1.45; color: var(--text-secondary); }
+.update-changes li { margin: 2px 0; }
+.update-changes li::marker { color: var(--text-muted, var(--text-secondary)); }
+.update-changes .update-changes-more { list-style: none; margin-left: -18px; opacity: 0.8; }
 .update-actions { display: flex; align-items: center; gap: 12px; margin-top: 8px; flex-wrap: wrap; }
 .update-warn { color: #fcd34d; }
 .update-progress-row { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }

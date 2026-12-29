@@ -34,6 +34,11 @@ pub struct UpdateCheck {
     pub update_available: bool,
     pub release_url: String,
     pub notes_excerpt: String,
+    /// Change bullets from the notes' changes section, plain text. Empty when there is no such
+    /// section; the UI then shows notes_excerpt instead.
+    pub notes_changes: Vec<String>,
+    /// Change bullets beyond notes_changes, shown as "+N more".
+    pub notes_more: usize,
     /// False when the release publishes no checksum for its installer; installing is then refused.
     pub checksum_available: bool,
     pub setup_name: Option<String>,
@@ -218,6 +223,217 @@ pub fn notes_excerpt(notes: &str, max_chars: usize) -> String {
         s = s.chars().take(max_chars.saturating_sub(1)).collect::<String>().trim_end().to_string() + "…";
     }
     s
+}
+
+/// Most change bullets shown under "Vigil X is available."; the rest become "+N more".
+pub const MAX_CHANGE_ITEMS: usize = 5;
+/// Longest change bullet shown before it is shortened with "…".
+pub const MAX_CHANGE_CHARS: usize = 110;
+
+/// The changes listed in a release's notes, ready to show as a short bullet list.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ChangeNotes {
+    /// Up to MAX_CHANGE_ITEMS bullets, markdown removed, each shortened.
+    pub items: Vec<String>,
+    /// How many further change bullets were left out.
+    pub more: usize,
+}
+
+/// A markdown heading ("## Changes") or a line that is only bold text ("**Changes**").
+/// Returns the heading level and its text.
+fn heading_of(line: &str) -> Option<(usize, String)> {
+    let t = line.trim();
+    if t.starts_with('#') {
+        let level = t.chars().take_while(|c| *c == '#').count();
+        if level <= 6 && t[level..].starts_with(' ') {
+            let text = t[level..].trim().trim_end_matches('#').trim();
+            return Some((level, text.to_string()));
+        }
+        return None;
+    }
+    if t.len() > 4 && t.starts_with("**") && t.ends_with("**") && !t[2..t.len() - 2].contains("**") {
+        return Some((6, t[2..t.len() - 2].trim().to_string()));
+    }
+    None
+}
+
+fn is_changes_heading(text: &str) -> bool {
+    let cleaned: String = text
+        .to_lowercase()
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '\u{2019}' | ':' | '*' | '\u{60}' | '#'))
+        .collect();
+    let s = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    matches!(
+        s.as_str(),
+        "changes"
+            | "change"
+            | "changelog"
+            | "change log"
+            | "whats changed"
+            | "what changed"
+            | "what has changed"
+            | "whats new"
+            | "what is new"
+            | "what is changed"
+            | "new in this release"
+    ) || s.starts_with("changes in ")
+        || s.starts_with("whats changed in ")
+        || s.starts_with("what changed in ")
+}
+
+/// Text of a markdown list item ("- x", "* x", "+ x", "1. x", "1) x"), if the line is one.
+fn bullet_text(line: &str) -> Option<&str> {
+    let t = line.trim_start();
+    for m in ["- ", "* ", "+ "] {
+        if let Some(rest) = t.strip_prefix(m) {
+            return Some(rest.trim());
+        }
+    }
+    let digits = t.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && digits <= 3 {
+        let rest = &t[digits..];
+        for m in [". ", ") "] {
+            if let Some(r) = rest.strip_prefix(m) {
+                return Some(r.trim());
+            }
+        }
+    }
+    None
+}
+
+/// Turns markdown into plain text: links keep their label, emphasis, code marks, HTML tags and
+/// leading task boxes are removed, and whitespace is collapsed.
+pub fn plain_text(md: &str) -> String {
+    let chars: Vec<char> = md.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        // [label](url) or ![alt](url)
+        let open = if c == '!' && chars.get(i + 1) == Some(&'[') { Some(i + 1) } else if c == '[' { Some(i) } else { None };
+        if let Some(b) = open {
+            if let Some(close) = (b + 1..chars.len()).find(|&j| chars[j] == ']') {
+                if chars.get(close + 1) == Some(&'(') {
+                    if let Some(end) = (close + 2..chars.len()).find(|&j| chars[j] == ')') {
+                        let label: String = chars[b + 1..close].iter().collect();
+                        out.push_str(&plain_text(&label));
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        // <https://...> autolinks and other <tags> are removed.
+        if c == '<' {
+            if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == '>') {
+                let inner: String = chars[i + 1..end].iter().collect();
+                if inner.starts_with("http") || inner.chars().next().is_some_and(|f| f.is_ascii_alphabetic() || f == '/') {
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if c == '\\' && i + 1 < chars.len() && chars[i + 1].is_ascii_punctuation() {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '\u{60}' || c == '*' {
+            i += 1;
+            continue;
+        }
+        // Underscores only count as emphasis at word edges, so snake_case names survive.
+        if c == '_' {
+            let prev_word = i > 0 && chars[i - 1].is_alphanumeric();
+            let next_word = chars.get(i + 1).is_some_and(|n| n.is_alphanumeric());
+            if !(prev_word && next_word) {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    let mut s = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    for task in ["[ ] ", "[x] ", "[X] "] {
+        if let Some(r) = s.strip_prefix(task) {
+            s = r.to_string();
+        }
+    }
+    s
+}
+
+/// Shortens text to at most max characters, cutting at a word boundary and adding "…".
+fn shorten(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let cut: String = s.chars().take(max.saturating_sub(1)).collect();
+    let cut = match cut.rfind(' ') {
+        Some(i) if i >= cut.len() / 2 => &cut[..i],
+        _ => cut.as_str(),
+    };
+    let cut = cut.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '.' | '-' | '—'));
+    format!("{}…", cut)
+}
+
+/// Reads the bullet list under the release notes' changes heading ("## Changes",
+/// "## What's Changed", ...). Returns None when there is no such heading or it has no bullets,
+/// so the caller can fall back to the plain excerpt.
+pub fn changes_from_notes(notes: &str) -> Option<ChangeNotes> {
+    let lines: Vec<&str> = notes.lines().collect();
+    let (start, level) = lines.iter().enumerate().find_map(|(i, l)| {
+        heading_of(l).filter(|(_, t)| is_changes_heading(t)).map(|(lv, _)| (i + 1, lv))
+    })?;
+    let mut bullets: Vec<String> = Vec::new();
+    let mut in_code = false;
+    let mut last_was_bullet = false;
+    for line in &lines[start..] {
+        let t = line.trim();
+        if t.starts_with("\u{60}\u{60}\u{60}") || t.starts_with("~~~") {
+            in_code = !in_code;
+            last_was_bullet = false;
+            continue;
+        }
+        if in_code {
+            continue;
+        }
+        if let Some((lv, _)) = heading_of(line) {
+            // A deeper subheading stays inside the section; anything else ends it.
+            if lv <= level {
+                break;
+            }
+            last_was_bullet = false;
+            continue;
+        }
+        if t.starts_with("**Full Changelog") {
+            break;
+        }
+        if let Some(body) = bullet_text(line) {
+            let text = plain_text(body);
+            if !text.is_empty() && !text.split_whitespace().next().is_some_and(is_hex64) {
+                bullets.push(text);
+            }
+            last_was_bullet = true;
+            continue;
+        }
+        // An indented line right after a bullet continues it.
+        if last_was_bullet && !t.is_empty() && line.starts_with([' ', '\t']) {
+            if let Some(last) = bullets.last_mut() {
+                last.push(' ');
+                last.push_str(&plain_text(t));
+            }
+            continue;
+        }
+        last_was_bullet = false;
+    }
+    if bullets.is_empty() {
+        return None;
+    }
+    let more = bullets.len().saturating_sub(MAX_CHANGE_ITEMS);
+    let items = bullets.iter().take(MAX_CHANGE_ITEMS).map(|b| shorten(b, MAX_CHANGE_CHARS)).collect();
+    Some(ChangeNotes { items, more })
 }
 
 pub fn update_dir() -> PathBuf {
@@ -540,6 +756,7 @@ pub fn check() -> Result<UpdateCheck, UpdateError> {
     let rel = latest_release().inspect_err(|e| crate::diag::log(format!("update: check failed: {}", e.message)))?;
     let current = env!("CARGO_PKG_VERSION").to_string();
     let newer = is_newer(&rel.version, &current);
+    let changes = changes_from_notes(&rel.notes);
     let checksum_available = match &rel.setup {
         Some((name, _)) if newer => expected_hash(&rel, name).is_ok(),
         _ => false,
@@ -551,6 +768,8 @@ pub fn check() -> Result<UpdateCheck, UpdateError> {
         update_available: newer,
         release_url: rel.url,
         notes_excerpt: notes_excerpt(&rel.notes, 280),
+        notes_changes: changes.as_ref().map(|c| c.items.clone()).unwrap_or_default(),
+        notes_more: changes.as_ref().map(|c| c.more).unwrap_or(0),
         checksum_available,
         setup_name: rel.setup.map(|s| s.0),
     })
@@ -711,5 +930,61 @@ mod tests {
         assert_eq!(r.location.as_deref(), Some("https://release-assets.githubusercontent.com/x"));
         let r = parse_headers("HTTP/2 200 \r\ncontent-length: 123\r\n");
         assert_eq!(r.content_length, Some(123));
+    }
+
+    #[test]
+    fn changes_read_from_changes_heading_as_plain_text() {
+        let notes = "## Changes\n\n- **Mark safe** now also watches the file.\n- The Dashboard says \u{60}Windows 11\u{60}.\n- See [the docs](https://example.com/x) for _details_.\n\n**Tagline**\n\n## Updating\n\n- Not a change\n";
+        let c = changes_from_notes(notes).unwrap();
+        assert_eq!(c.items, vec!["Mark safe now also watches the file.", "The Dashboard says Windows 11.", "See the docs for details."]);
+        assert_eq!(c.more, 0);
+    }
+
+    #[test]
+    fn changes_accept_other_headings_and_skip_text_before_them() {
+        for h in ["## What's Changed", "### What changed:", "**Changes**", "## Changelog", "## Changes in 1.2.8"] {
+            let notes = format!("**Free, lightweight Windows security.**\n\n{}\n\n* First\n* Second\n\n## Downloads\n\n- Vigil_setup.exe\n", h);
+            let c = changes_from_notes(&notes).unwrap_or_else(|| panic!("no section for {}", h));
+            assert_eq!(c.items, vec!["First", "Second"], "{}", h);
+        }
+    }
+
+    #[test]
+    fn changes_are_limited_and_shortened() {
+        let long = "- Fixed a false positive where attach.dll, a standard library in the Java runtime bundled with Minecraft and CurseForge, was flagged as a clean cheat loader.";
+        let mut notes = String::from("## Changes\n\n");
+        notes.push_str(long);
+        notes.push('\n');
+        for i in 2..=7 {
+            notes.push_str(&format!("- Change number {}\n", i));
+        }
+        let c = changes_from_notes(&notes).unwrap();
+        assert_eq!(c.items.len(), MAX_CHANGE_ITEMS);
+        assert_eq!(c.more, 2);
+        assert!(c.items[0].chars().count() <= MAX_CHANGE_CHARS, "{}", c.items[0]);
+        assert!(c.items[0].ends_with('…'));
+        assert_eq!(c.items[1], "Change number 2");
+    }
+
+    #[test]
+    fn changes_join_wrapped_bullets_and_ignore_code_blocks() {
+        let notes = "## Changes\n\n1. First part\n   continued here\n2. Second\n\n\u{60}\u{60}\u{60}\n- not a bullet\n\u{60}\u{60}\u{60}\n\n## SHA-256 checksums\n\n- d176fd3959648cfbd10f2076505ea094e9182c0e5efb83b56922b1fc7bb7d801  a.exe\n";
+        let c = changes_from_notes(notes).unwrap();
+        assert_eq!(c.items, vec!["First part continued here", "Second"]);
+    }
+
+    #[test]
+    fn changes_fall_back_when_there_is_no_section() {
+        assert_eq!(changes_from_notes("**Intro**\n\n## New\n\n- First thing\n"), None);
+        assert_eq!(changes_from_notes("## Changes\n\nJust a paragraph.\n\n## Downloads\n\n- a\n"), None);
+        assert_eq!(changes_from_notes(""), None);
+        // Old excerpt still works for those notes.
+        assert_eq!(notes_excerpt("**Intro**\n\n## New\n\n- First thing\n", 280), "Intro · First thing");
+    }
+
+    #[test]
+    fn changes_keep_snake_case_names() {
+        let c = changes_from_notes("## Changes\n\n- Renamed my_file_name and __init__ stays readable\n").unwrap();
+        assert_eq!(c.items, vec!["Renamed my_file_name and init stays readable"]);
     }
 }
