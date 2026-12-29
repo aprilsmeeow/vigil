@@ -12,6 +12,7 @@ Vigil is an open-source (GPL-3.0) malware and cheat-loader scanner for Windows 1
 - **Broad offline detection:** Ships with **303** GPL-3.0-compatible YARA rules (curated from YARA-Forge Core plus Vigil's cheat-harm rules), **15,000** active malware SHA-256 hashes, and **2,246** vulnerable BYOVD drivers from LOLDrivers — all scanned locally with manual, user-triggered updates and optional free hash-only VirusTotal / MalwareBazaar lookups.
 - **Packer-friendly scoring:** Packers like Themida, VMProtect, and UPX are scored **Low (Informational)** on their own unless harmful traits are also present.
 - **Forensic History, Family Tree & Remediation:** Per-detection timeline (Prefetch, Amcache, ShimCache, Event Logs, Path history via NTFS USN journal & Zone.Identifier), Family Tree drop/copy/persistence graph, Stop & Quarantine, Quarantine on reboot, tamper checks, and offline scan guidance (including bootable USB rescue scanner steps when Microsoft Defender isn't installed).
+- **Manual updates:** Click **Check for updates** in Settings to see whether a newer release is on GitHub. **Update now** downloads the installer into `%TEMP%\vigil-update%`, checks its SHA-256 against the release's `SHA256SUMS.txt`, and starts the installer, which upgrades Vigil in place. The download is removed the next time Vigil starts. Nothing is checked or downloaded in the background.
 - **Optional admin mode:** Turn on **Always run as admin (no prompt)** in Settings to open Vigil elevated without a UAC prompt each time. Vigil keeps a protected copy in Program Files so other programs can't hijack it.
 
 ## Windows SmartScreen warning
@@ -31,5 +32,5 @@ npm run build:release
 
 ## Privacy & License
 
-- **Privacy:** Vigil collects no telemetry. All scans, YARA rules, hash lists, and driver checks run 100% offline. Network requests happen only when you click a hash lookup or a manual database update. API keys are stored in Windows Credential Manager.
+- **Privacy:** Vigil collects no telemetry. All scans, YARA rules, hash lists, and driver checks run 100% offline. Network requests happen only when you click a hash lookup, a manual database update, or **Check for updates** in Settings. API keys are stored in Windows Credential Manager.
 - **License:** [GNU General Public License v3.0 or later](LICENSE). Third-party dataset attributions and licenses are listed in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).

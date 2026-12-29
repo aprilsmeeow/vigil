@@ -708,3 +708,33 @@ export interface DeleteResult {
   skipped: string[];
   message: string;
 }
+
+export interface UpdateCheck {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  notes_excerpt: string;
+  checksum_available: boolean;
+  setup_name: string | null;
+}
+
+export interface UpdateDownload {
+  version: string;
+  setup_path: string;
+  sha256: string;
+  checksum_source: string;
+}
+
+export interface UpdateProgress {
+  downloaded: number;
+  total: number;
+  phase: "checksum" | "download" | "verify";
+}
+
+export interface UpdateError {
+  message: string;
+  offer_release_page: boolean;
+  release_url: string;
+  cancelled: boolean;
+}

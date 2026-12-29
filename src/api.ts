@@ -708,7 +708,7 @@ export async function allowAndWatchDetection(params: {
 // Browser preview keeps a simulated admin mode in memory.
 const previewAdmin: import("./types").AdminModeStatus = {
   supported: true, state: "off", elevated: false, copy_version: null,
-  current_version: "1.2.5", prompt_refresh: false, error: null,
+  current_version: "1.2.6", prompt_refresh: false, error: null,
 };
 
 export async function getAdminMode(): Promise<import("./types").AdminModeStatus> {
@@ -753,4 +753,36 @@ export async function deletePermanently(scanId: string, detectionId: string, inc
 export async function deleteQuarantinedPermanently(id: string, includeFamily: boolean): Promise<DeleteResultT> {
   if (!isTauriRuntime()) throw PREVIEW_NO_DELETE;
   return invoke<DeleteResultT>("delete_quarantined_permanently", { id, includeFamily });
+}
+
+export async function checkForUpdates(): Promise<import("./types").UpdateCheck> {
+  if (!isTauriRuntime()) {
+    return { current_version: "1.2.6", latest_version: "1.2.6", update_available: false, release_url: "", notes_excerpt: "", checksum_available: false, setup_name: null };
+  }
+  return tauriInvoke("check_for_updates");
+}
+
+export async function downloadUpdate(): Promise<import("./types").UpdateDownload> {
+  if (!isTauriRuntime()) throw "Updates are only available in the Windows app.";
+  return tauriInvoke("download_update");
+}
+
+export async function cancelUpdateDownload(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return tauriInvoke("cancel_update_download");
+}
+
+export async function discardUpdate(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return tauriInvoke("discard_update");
+}
+
+export async function installUpdate(): Promise<void> {
+  if (!isTauriRuntime()) throw "Updates are only available in the Windows app.";
+  return tauriInvoke("install_update");
+}
+
+export async function openReleasePage(url: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  return tauriInvoke("open_release_page", { url });
 }

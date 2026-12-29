@@ -2765,3 +2765,14 @@ input[type="checkbox"]:focus-visible {
 .action-legend-list dd { margin: 0; color: var(--text-secondary); }
 .delete-family { display: flex; align-items: center; gap: 8px; font-size: 13px; cursor: pointer; }
 .delete-family-list { margin: 8px 0 0; padding-left: 20px; max-height: 140px; overflow: auto; font-size: 11px; word-break: break-all; }
+
+/* Manual update check (Settings) */
+.update-version { font-weight: 500; font-size: 11px; color: var(--text-secondary); }
+.update-result { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--border); font-size: 12px; }
+.update-new { font-weight: 600; font-size: 13px; }
+.update-notes { margin: 4px 0 0; line-height: 1.45; color: var(--text-secondary); }
+.update-actions { display: flex; align-items: center; gap: 12px; margin-top: 8px; flex-wrap: wrap; }
+.update-warn { color: #fcd34d; }
+.update-progress-row { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.update-progress-row .link-btn { margin-left: auto; }
+.progress-fill.update-indeterminate { opacity: 0.6; }

@@ -33,6 +33,7 @@ pub mod settings;
 pub mod selfguard;
 pub mod severity;
 pub mod startup;
+pub mod updater;
 pub mod yara;
 mod yara_cond;
 

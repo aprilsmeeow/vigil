@@ -127,6 +127,8 @@ impl AppState {
         }
 
         diag::init(&base_dir);
+        // Remove installers left in %TEMP%\vigil-update by an earlier update.
+        scanner_core::updater::cleanup_update_dir();
         diag::log(format!("Vigil {} started", env!("CARGO_PKG_VERSION")));
         let prev_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -806,6 +808,68 @@ fn set_start_in_tray_impl(state: &AppState, enabled: bool) -> Result<WatchStatus
 }
 
 #[tauri::command]
+async fn check_for_updates(app: AppHandle) -> Result<scanner_core::updater::UpdateCheck, scanner_core::updater::UpdateError> {
+    let _ = app;
+    tauri::async_runtime::spawn_blocking(scanner_core::updater::check)
+        .await
+        .map_err(|e| scanner_core::updater::UpdateError::internal(format!("Background task failed: {}", e)))?
+}
+
+#[tauri::command]
+async fn download_update(app: AppHandle) -> Result<scanner_core::updater::DownloadResult, scanner_core::updater::UpdateError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut last = std::time::Instant::now() - Duration::from_secs(1);
+        scanner_core::updater::download(&mut |p| {
+            if last.elapsed() >= Duration::from_millis(120) || p.phase != "download" {
+                last = std::time::Instant::now();
+                let _ = app.emit("update-progress", p);
+            }
+        })
+    })
+    .await
+    .map_err(|e| scanner_core::updater::UpdateError::internal(format!("Background task failed: {}", e)))?
+}
+
+#[tauri::command]
+fn cancel_update_download() {
+    scanner_core::updater::cancel();
+}
+
+#[tauri::command]
+async fn discard_update(app: AppHandle) -> Result<(), String> {
+    run_blocking(app, false, |_, _| {
+        scanner_core::updater::discard();
+        Ok(())
+    })
+    .await
+}
+
+/// Starts the verified installer, then exits Vigil so its files can be replaced.
+#[tauri::command]
+async fn install_update(app: AppHandle) -> Result<(), scanner_core::updater::UpdateError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        scanner_core::updater::launch_installer()?;
+        state.explicit_quit.store(true, Ordering::SeqCst);
+        state.etw.shutdown();
+        let handle = app.clone();
+        std::thread::spawn(move || {
+            // Give Explorer a moment to start the installer before this process exits.
+            std::thread::sleep(Duration::from_millis(1500));
+            handle.exit(0);
+        });
+        Ok(())
+    })
+    .await
+    .map_err(|e| scanner_core::updater::UpdateError::internal(format!("Background task failed: {}", e)))?
+}
+
+#[tauri::command]
+async fn open_release_page(app: AppHandle, url: String) -> Result<(), String> {
+    run_blocking(app, false, move |_, _| scanner_core::updater::open_release_page(&url)).await
+}
+
+#[tauri::command]
 async fn get_admin_mode(app: AppHandle) -> Result<elevation::AdminStatus, String> {
     run_blocking(app, false, |state, _| Ok(elevation::status(&state.data_dir))).await
 }
@@ -1206,6 +1270,12 @@ pub fn run() {
             delete_quarantined_permanently,
             set_admin_mode,
             dismiss_admin_refresh,
+            check_for_updates,
+            download_update,
+            cancel_update_download,
+            discard_update,
+            install_update,
+            open_release_page,
             get_detection_history,
             get_running_processes_for_file,
             stop_and_quarantine,

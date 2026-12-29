@@ -4,6 +4,6 @@ members = ["scanner-core", "src-tauri"]
 default-members = ["scanner-core"]
 
 [workspace.package]
-version = "1.2.5"
+version = "1.2.6"
 edition = "2021"
 license = "GPL-3.0-or-later"
