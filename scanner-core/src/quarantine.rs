@@ -155,6 +155,72 @@ impl QuarantineVault {
         Ok(entry)
     }
 
+
+    /// Finalize a file previously moved to a pending staging path on reboot into a normal
+    /// reversible .qvault entry that restores back to `original_path`.
+    pub fn quarantine_staged_file(
+        &self,
+        staged_path: &Path,
+        original_path: impl Into<String>,
+        classification_label: impl Into<String>,
+        severity: SeverityLevel,
+        description: impl Into<String>,
+    ) -> Result<QuarantineEntry, QuarantineError> {
+        if !staged_path.exists() {
+            return Err(QuarantineError::FileNotFound(
+                staged_path.to_string_lossy().to_string(),
+            ));
+        }
+
+        let original_bytes = fs::read(staged_path)?;
+        let file_size = original_bytes.len() as u64;
+        let original_sha256 = sha256_hex(&original_bytes);
+        let original_path_str = original_path.into();
+
+        let id = Uuid::new_v4().to_string();
+        let vault_file_name = format!("{}.qvault", id);
+        let vault_file_path = self.vault_dir.join(&vault_file_name);
+
+        let key = derive_key(&id, &original_sha256);
+        let mut container = Vec::with_capacity(8 + 1 + 32 + original_bytes.len());
+        container.extend_from_slice(VAULT_MAGIC);
+        container.push(VAULT_VERSION);
+        container.extend_from_slice(&key);
+        for (i, &b) in original_bytes.iter().enumerate() {
+            container.push(b ^ key[i % key.len()]);
+        }
+
+        fs::write(&vault_file_path, &container)?;
+
+        let file_name = Path::new(&original_path_str)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown")
+            .to_string();
+
+        let entry = QuarantineEntry {
+            id: id.clone(),
+            original_path: original_path_str,
+            file_name,
+            original_sha256,
+            file_size,
+            quarantined_at: Utc::now().to_rfc3339(),
+            vault_file_name,
+            classification_label: classification_label.into(),
+            severity,
+            description: description.into(),
+            triggering_events: Vec::new(),
+            family_group_id: None,
+        };
+
+        let mut entries = self.list()?;
+        entries.insert(0, entry.clone());
+        self.save_manifest(&entries)?;
+
+        fs::remove_file(staged_path)?;
+        Ok(entry)
+    }
+
     /// Tag vault entries as members of one quarantined family (for "Restore family").
     pub fn set_family_group(&self, ids: &[String], group: &str) -> Result<(), QuarantineError> {
         let mut entries = self.list()?;

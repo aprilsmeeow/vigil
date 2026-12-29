@@ -6,6 +6,15 @@ use scanner_core::behavior::{
 };
 use scanner_core::drivers::{update_loldrivers_from_network, LolDriversDb};
 use scanner_core::etw::EtwConsumerController;
+use scanner_core::forensics::{collect_detection_history, DetectionHistory};
+use scanner_core::integrity::{
+    assess_rootkit_indicators, mark_clean_shutdown, run_defender_offline_scan as core_run_defender_offline,
+    run_live_process_cross_view, run_startup_integrity_check, RootkitAssessment, StartupIntegrityStatus,
+};
+use scanner_core::remediation::{
+    find_running_processes_for_file, stop_and_quarantine_file, PendingRebootEntry,
+    PendingRebootStore, RunningProcessInfo, StopAndQuarantineResult,
+};
 use scanner_core::watch::{
     default_watch_folders, handle_watched_file_event, set_start_in_tray_at_signin,
     EventDebouncer, WatchActivityStore,
@@ -45,6 +54,7 @@ pub struct AppState {
     pub active_cancel: Mutex<Option<Arc<AtomicBool>>>,
     pub explicit_quit: AtomicBool,
     pub etw: Arc<EtwConsumerController>,
+    pub startup_integrity: Mutex<StartupIntegrityStatus>,
 }
 
 impl AppState {
@@ -55,12 +65,28 @@ impl AppState {
         let vault_dir = base_dir.join("quarantine-vault");
         let _ = fs::create_dir_all(&base_dir);
         let _ = fs::create_dir_all(&vault_dir);
+
+        // Finalize any pending reboot quarantines moved by Windows on startup
+        if let Ok(vault) = QuarantineVault::new(&vault_dir) {
+            let pending = PendingRebootStore::new(&vault_dir);
+            let report = pending.finalize_moved(&vault);
+            if !report.finalized.is_empty() {
+                if let Ok(store) = ScanHistoryStore::new(&base_dir) {
+                    for e in &report.finalized {
+                        let _ = store.mark_quarantined(&e.original_path, Some(e.id.clone()));
+                    }
+                }
+            }
+        }
+        let startup_integrity = run_startup_integrity_check(&base_dir, env!("CARGO_PKG_VERSION"));
+
         Self {
             data_dir: base_dir,
             vault_dir,
             active_cancel: Mutex::new(None),
             explicit_quit: AtomicBool::new(false),
             etw: Arc::new(EtwConsumerController::new()),
+            startup_integrity: Mutex::new(startup_integrity),
         }
     }
 }
@@ -776,6 +802,106 @@ fn spawn_passive_watch_loop(app: AppHandle, data_dir: PathBuf, vault_dir: PathBu
     });
 }
 
+
+#[tauri::command]
+fn get_detection_history(
+    state: State<'_, AppState>,
+    file_path: String,
+    sha256: String,
+) -> Result<DetectionHistory, String> {
+    let known: Vec<(String, String)> = ScanHistoryStore::new(&state.data_dir)
+        .and_then(|s| s.list())
+        .ok()
+        .and_then(|mut list| list.drain(..).next())
+        .map(|rec| {
+            rec.detections
+                .into_iter()
+                .map(|d| (d.file_path, d.sha256))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(collect_detection_history(&file_path, &sha256, &known))
+}
+
+#[tauri::command]
+fn get_running_processes_for_file(file_path: String) -> Vec<RunningProcessInfo> {
+    find_running_processes_for_file(&file_path)
+}
+
+#[tauri::command]
+fn stop_and_quarantine(
+    state: State<'_, AppState>,
+    file_path: String,
+    classification_label: String,
+    severity: SeverityLevel,
+    description: String,
+) -> Result<StopAndQuarantineResult, String> {
+    let vault = QuarantineVault::new(&state.vault_dir).map_err(|e| e.to_string())?;
+    let res = stop_and_quarantine_file(
+        &vault,
+        std::path::Path::new(&file_path),
+        &classification_label,
+        severity,
+        &description,
+    );
+    if let Some(ref entry) = res.quarantined_entry {
+        if let Ok(store) = ScanHistoryStore::new(&state.data_dir) {
+            let _ = store.mark_quarantined(&entry.original_path, Some(entry.id.clone()));
+        }
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+fn schedule_quarantine_on_reboot(
+    state: State<'_, AppState>,
+    file_path: String,
+    classification_label: String,
+    severity: SeverityLevel,
+    description: String,
+) -> Result<PendingRebootEntry, String> {
+    let store = PendingRebootStore::new(&state.vault_dir);
+    store.schedule(
+        std::path::Path::new(&file_path),
+        &classification_label,
+        severity,
+        &description,
+    )
+}
+
+#[tauri::command]
+fn list_pending_reboot_quarantines(state: State<'_, AppState>) -> Vec<PendingRebootEntry> {
+    PendingRebootStore::new(&state.vault_dir).list()
+}
+
+#[tauri::command]
+fn cancel_pending_reboot_quarantine(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    PendingRebootStore::new(&state.vault_dir).cancel(&id)
+}
+
+#[tauri::command]
+fn get_startup_integrity(state: State<'_, AppState>) -> StartupIntegrityStatus {
+    state.startup_integrity.lock().unwrap().clone()
+}
+
+#[tauri::command]
+fn get_rootkit_assessment(
+    state: State<'_, AppState>,
+    vulnerable_drivers: Vec<String>,
+) -> RootkitAssessment {
+    let hidden_procs = run_live_process_cross_view(&[]);
+    let integrity = state.startup_integrity.lock().unwrap().clone();
+    assess_rootkit_indicators(&hidden_procs, &[], &vulnerable_drivers, Some(&integrity))
+}
+
+#[tauri::command]
+fn run_defender_offline_scan() -> Result<String, String> {
+    core_run_defender_offline()
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -803,6 +929,7 @@ pub fn run() {
                     "quit" => {
                         let st = app.state::<AppState>();
                         st.etw.shutdown();
+                        mark_clean_shutdown(&st.data_dir);
                         st.explicit_quit.store(true, Ordering::SeqCst);
                         app.exit(0);
                     }
@@ -860,6 +987,15 @@ pub fn run() {
             set_watch_paused,
             set_start_in_tray,
             relaunch_vigil_as_admin,
+            get_detection_history,
+            get_running_processes_for_file,
+            stop_and_quarantine,
+            schedule_quarantine_on_reboot,
+            list_pending_reboot_quarantines,
+            cancel_pending_reboot_quarantine,
+            get_startup_integrity,
+            get_rootkit_assessment,
+            run_defender_offline_scan,
         ])
         .build(tauri::generate_context!())
         .expect("error while building Vigil Tauri application");
@@ -880,7 +1016,9 @@ pub fn run() {
             }
             st.etw.shutdown();
         } else if let RunEvent::Exit = event {
-            app_handle.state::<AppState>().etw.shutdown();
+            let st = app_handle.state::<AppState>();
+            st.etw.shutdown();
+            mark_clean_shutdown(&st.data_dir);
         }
     });
 }

@@ -72,7 +72,11 @@ mod platform {
     }
 
     pub fn read(_dir: &Path, kind: ApiKeyKind) -> Result<Option<String>, String> {
-        let target = wide(kind.target());
+        read_named(_dir, kind.target())
+    }
+
+    pub fn read_named(_dir: &Path, target_name: &str) -> Result<Option<String>, String> {
+        let target = wide(target_name);
         let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
         let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut cred) };
         if ok == 0 || cred.is_null() {
@@ -98,7 +102,11 @@ mod platform {
     }
 
     pub fn write(_dir: &Path, kind: ApiKeyKind, value: &str) -> Result<(), String> {
-        let mut target = wide(kind.target());
+        write_named(_dir, kind.target(), value)
+    }
+
+    pub fn write_named(_dir: &Path, target_name: &str, value: &str) -> Result<(), String> {
+        let mut target = wide(target_name);
         let mut user = wide("Vigil");
         let mut blob: Vec<u8> = value.encode_utf16().flat_map(|u| u.to_le_bytes()).collect();
         let cred = CREDENTIALW {
@@ -119,7 +127,7 @@ mod platform {
         if ok == 0 {
             return Err(format!(
                 "Windows Credential Manager rejected {} (error {})",
-                kind.target(),
+                target_name,
                 std::io::Error::last_os_error()
             ));
         }
@@ -183,15 +191,23 @@ mod platform {
     }
 
     pub fn read(dir: &Path, kind: ApiKeyKind) -> Result<Option<String>, String> {
+        read_named(dir, kind.fallback_field())
+    }
+
+    pub fn read_named(dir: &Path, field: &str) -> Result<Option<String>, String> {
         Ok(load(dir)
-            .get(kind.fallback_field())
+            .get(field)
             .filter(|s| !s.is_empty())
             .cloned())
     }
 
     pub fn write(dir: &Path, kind: ApiKeyKind, value: &str) -> Result<(), String> {
+        write_named(dir, kind.fallback_field(), value)
+    }
+
+    pub fn write_named(dir: &Path, field: &str, value: &str) -> Result<(), String> {
         let mut map = load(dir);
-        map.insert(kind.fallback_field().to_string(), value.to_string());
+        map.insert(field.to_string(), value.to_string());
         store(dir, &map)
     }
 
@@ -236,4 +252,22 @@ pub fn data_dir_of(settings_path: &Path) -> PathBuf {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Read or generate the per-install HMAC secret stored in Windows Credential Manager
+/// (or local owner-only fallback on non-Windows).
+pub fn read_or_create_integrity_secret(dir: &Path) -> Result<String, String> {
+    #[cfg(windows)]
+    let name = "Vigil/IntegrityHmacKey";
+    #[cfg(not(windows))]
+    let name = "integrity_hmac_key";
+
+    if let Ok(Some(existing)) = platform::read_named(dir, name) {
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+    }
+    let generated = format!("{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
+    platform::write_named(dir, name, &generated)?;
+    Ok(generated)
 }
