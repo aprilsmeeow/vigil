@@ -557,6 +557,9 @@ pub struct AppSettings {
     /// Guard exclusions: process names, full paths, or folder prefixes
     #[serde(default)]
     pub sentry_guard_exclusions: Vec<String>,
+    /// User dismissed the "Defender real-time protection disabled" note. Kept across restarts and upgrades.
+    #[serde(default)]
+    pub defender_disabled_notice_dismissed: bool,
 }
 
 fn default_toast_min_severity() -> SeverityLevel {
@@ -590,6 +593,7 @@ impl Default for AppSettings {
             sentry_guard_remote_access: true,
             sentry_guard_keylog_capture: true,
             sentry_guard_exclusions: Vec::new(),
+            defender_disabled_notice_dismissed: false,
         }
     }
 }

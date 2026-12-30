@@ -71,6 +71,9 @@ function resolveVerdictLabel(det: Detection): string {
 }
 
 function classificationLabel(det: Detection): string {
+  if (det.classification.family === "Safe File Changed (Baseline Drift)") {
+    return "Safe file changed (baseline drift)";
+  }
   const base =
     det.classification.kind === "malicious"
       ? "Malicious"
@@ -136,6 +139,7 @@ export function ThreatsView({
   const [expandedReasoning, setExpandedReasoning] = useState<Record<string, boolean>>({});
   const [expandedTimeline, setExpandedTimeline] = useState<Record<string, boolean>>({});
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [feedbackError, setFeedbackError] = useState(false);
   const [leavingIds, setLeavingIds] = useState<Record<string, boolean>>({});
   const confirmPresence = usePresence(confirmDet !== null, DUR.med);
   const confirmShown = useRetained(confirmDet);
@@ -296,7 +300,7 @@ export function ThreatsView({
       </div>
 
       {feedback && (
-        <div className="info-banner notice-anim" key={feedback}>
+        <div className={feedbackError ? "error-banner notice-anim" : "info-banner notice-anim"} key={feedback}>
           <CheckCircle2 size={15} />
           <span>{feedback}</span>
         </div>
@@ -389,7 +393,7 @@ export function ThreatsView({
                       {det.archive_path && (
                         <span className="badge badge-low">Inside Archive</span>
                       )}
-                      {det.allowlisted && (
+                      {det.allowlisted && !det.previously_marked_safe && (
                         <span className="badge badge-clean">Marked safe</span>
                       )}
                       {det.quarantined && (
@@ -506,8 +510,8 @@ export function ThreatsView({
                       ))}
                       {det.allowlist_entry_id && (
                         <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-                          <button className="btn btn-secondary" style={{ fontSize: 12, padding: "4px 10px" }} onClick={async () => { await onKeepSafeBaseline(det.allowlist_entry_id!); setFeedback("Updated safe baseline for " + det.file_name + "."); }}>Keep Safe (Update Baseline)</button>
-                          <button className="btn btn-danger" style={{ fontSize: 12, padding: "4px 10px" }} onClick={async () => { await onRemoveFromSafeList(det.allowlist_entry_id!); setFeedback("Removed " + det.file_name + " from Safe List."); }}>Remove from Marked safe</button>
+                          <button className="btn btn-secondary" style={{ fontSize: 12, padding: "4px 10px" }} onClick={async () => { try { await onKeepSafeBaseline(det.allowlist_entry_id!); setFeedbackError(false); setFeedback("Updated safe baseline for " + det.file_name + ". This finding is cleared."); } catch (err) { setFeedbackError(true); setFeedback("Could not update the safe baseline: " + String(err)); } }}>Keep Safe (Update Baseline)</button>
+                          <button className="btn btn-danger" style={{ fontSize: 12, padding: "4px 10px" }} onClick={async () => { try { await onRemoveFromSafeList(det.allowlist_entry_id!); setFeedbackError(false); setFeedback("Removed " + det.file_name + " from Marked safe."); } catch (err) { setFeedbackError(true); setFeedback("Could not remove " + det.file_name + " from Marked safe: " + String(err)); } }}>Remove from Marked safe</button>
                         </div>
                       )}
                     </div>

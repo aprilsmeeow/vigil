@@ -358,6 +358,29 @@ fn inspect_resource_access_impl(file_path: String) -> Result<ResourceAccessRepor
     }
 }
 
+
+#[tauri::command]
+async fn dismiss_defender_disabled_notice(app: AppHandle) -> Result<(), String> {
+    run_blocking(app, false, move |state, _app| {
+        SettingsStore::new(&state.data_dir)
+            .and_then(|s| s.update(|st| st.defender_disabled_notice_dismissed = true))
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    })
+    .await
+}
+
+#[tauri::command]
+async fn defender_disabled_notice_dismissed(app: AppHandle) -> Result<bool, String> {
+    run_blocking(app, false, move |state, _app| {
+        Ok(SettingsStore::new(&state.data_dir)
+            .and_then(|s| s.load())
+            .map(|s| s.defender_disabled_notice_dismissed)
+            .unwrap_or(false))
+    })
+    .await
+}
+
 #[tauri::command]
 async fn get_settings(app: AppHandle) -> Result<AppSettings, String> {
     run_blocking(app, false, move |state, _app| get_settings_impl(state)).await
@@ -422,6 +445,7 @@ fn remove_allowlist_impl(state: &AppState, id: String) -> Result<bool, String> {
     if let Some(s) = sha {
         if let Ok(hist) = ScanHistoryStore::new(&state.data_dir) {
             let _ = hist.mark_allowlisted(&s, false);
+            let _ = hist.clear_safe_file_marks(&id, &s);
         }
     }
     Ok(removed)
@@ -646,9 +670,13 @@ fn keep_safe_update_baseline_impl(state: &AppState, id: String) -> Result<Allowl
     let yara = YaraEngine::shared(&settings.yara_rule_folders);
     let startup = cached_startup_audit();
     let _w = write_lock("allowlist");
-    AllowlistStore::new(&state.data_dir)
+    let entry = AllowlistStore::new(&state.data_dir)
         .and_then(|s| s.update_baseline(&id, Some(&*yara), &startup))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    ScanHistoryStore::new(&state.data_dir)
+        .and_then(|h| h.resolve_safe_file_drift(&entry.id, entry.path.as_deref()))
+        .map_err(|e| format!("Baseline updated, but the saved scan could not be updated: {}", e))?;
+    Ok(entry)
 }
 
 #[tauri::command]
@@ -845,6 +873,7 @@ async fn install_update(app: AppHandle) -> Result<(), scanner_core::updater::Upd
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<AppState>();
         scanner_core::updater::launch_installer()?;
+        mark_clean_shutdown(&state.data_dir);
         state.explicit_quit.store(true, Ordering::SeqCst);
         state.etw.shutdown();
         let handle = app.clone();
@@ -879,6 +908,7 @@ async fn set_admin_mode(app: AppHandle, enabled: bool) -> Result<bool, String> {
     run_blocking(app, false, move |state, app| {
         let exiting = elevation::toggle(&state.data_dir, enabled)?;
         if exiting {
+            mark_clean_shutdown(&state.data_dir);
             state.explicit_quit.store(true, Ordering::SeqCst);
             app.exit(0);
         }
@@ -895,6 +925,7 @@ async fn dismiss_admin_refresh(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 fn relaunch_vigil_as_admin(app: AppHandle) -> Result<(), String> {
     relaunch_as_admin()?;
+    mark_clean_shutdown(&app.state::<AppState>().data_dir);
     app.state::<AppState>().explicit_quit.store(true, Ordering::SeqCst);
     app.exit(0);
     Ok(())
@@ -1174,6 +1205,10 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(AppState::new())
         .setup(|app| {
+            {
+                let st = app.state::<AppState>();
+                scanner_core::integrity::start_session_watchers(st.data_dir.clone());
+            }
             let handle = app.handle().clone();
             elevation::on_activate(move || {
                 let h = handle.clone();
@@ -1269,6 +1304,8 @@ pub fn run() {
             update_malware_hashes_feed,
             mark_safe,
             get_watch_status,
+            dismiss_defender_disabled_notice,
+            defender_disabled_notice_dismissed,
             set_watch_mode,
             set_watch_paused,
             set_start_in_tray,

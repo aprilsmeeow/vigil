@@ -105,6 +105,15 @@ pub const KERNEL_PROCESS_EVENT_IDS: [u16; 3] = [1, 2, 5];
 /// Kernel-Network: TCP/UDP connect, accept and listen. Send events are not used.
 pub const KERNEL_NETWORK_EVENT_IDS: [u16; 4] = [12, 15, 28, 31];
 
+
+/// True when Kernel-File CreateOptions carries a disposition that creates or overwrites a file.
+/// The disposition is the high byte of CreateOptions: 0 SUPERSEDE, 1 OPEN, 2 CREATE,
+/// 3 OPEN_IF, 4 OVERWRITE, 5 OVERWRITE_IF. OPEN_IF is excluded because it usually opens an
+/// existing file and ETW does not say whether it created one.
+pub fn create_options_create_or_overwrite(create_options: u32) -> bool {
+    matches!((create_options >> 24) & 0xff, 0 | 2 | 4 | 5)
+}
+
 /// Cheap callback-side check mirroring the provider-side filters.
 pub fn kernel_file_event_wanted(eid: u16, profile: EtwProfile) -> bool {
     matches!(eid, 10 | 11 | 12 | 14 | 19 | 26 | 27 | 30) || (profile.file_read_write && matches!(eid, 15 | 16))
@@ -852,7 +861,7 @@ pub fn map_raw_event_batch_indexed(
                         &mut out,
                         timestamp,
                         *pid,
-                        "Create",
+                        "CreateNewFile",
                         &resolved,
                         true,
                         pid_cache,
@@ -1798,7 +1807,14 @@ impl EtwConsumerController {
                             pid,
                             file_object,
                             file_name: name,
-                            is_new_file: eid == 30 || eid == 12,
+                            // ID 12 (Create) fires for every open. Only ID 30 (CreateNewFile) or a
+                            // create disposition that creates, supersedes or overwrites is a real creation.
+                            is_new_file: eid == 30
+                                || (eid == 12
+                                    && parser
+                                        .try_parse::<u32>("CreateOptions")
+                                        .ok()
+                                        .is_some_and(create_options_create_or_overwrite)),
                         }
                     }
                     14 => RawEtwEvent::FileClose { file_object },
@@ -2488,4 +2504,14 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn create_disposition_distinguishes_opens_from_creation() {
+        assert!(!create_options_create_or_overwrite(1 << 24)); // FILE_OPEN
+        assert!(!create_options_create_or_overwrite(3 << 24)); // FILE_OPEN_IF
+        assert!(create_options_create_or_overwrite(2 << 24)); // FILE_CREATE
+        assert!(create_options_create_or_overwrite(0)); // FILE_SUPERSEDE
+        assert!(create_options_create_or_overwrite(4 << 24)); // FILE_OVERWRITE
+        assert!(create_options_create_or_overwrite(5 << 24)); // FILE_OVERWRITE_IF
+    }
 }

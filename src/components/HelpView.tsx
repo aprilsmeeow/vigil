@@ -109,7 +109,7 @@ const SECTIONS: HelpSection[] = [
         <li>Sentry is optional, quiet background monitoring of files you marked safe and of Downloads. You can add more folders under <strong>Sentry Folders</strong>. It observes and alerts; it never blocks.</li>
         <li>It's off by default. When it's on, the Sentry tab is dark green; when it's off, dark red. You can <strong>Pause</strong> and <strong>Resume</strong> it. When on, Vigil stays in the system tray, and closing the window frees its memory.</li>
         <li><strong>Marked safe</strong> lists every file you marked safe. Expand a file to edit the folders it may use or relearn them. <strong>Remove</strong> stops watching it and shows it in scans again.</li>
-        <li>Every scan re-checks safe files. If one changed since it was marked safe, it's flagged as <strong>Suspicious (safe file changed since baseline)</strong> with a <strong>Previously marked safe</strong> badge.</li>
+        <li>Every scan re-checks safe files. If one changed since it was marked safe, it's flagged as <strong>Suspicious (safe file changed since baseline)</strong> with a <strong>Previously marked safe</strong> badge. Reading a file changes its Last Access Time, so that alone is not treated as a change. <strong>Keep Safe (Update Baseline)</strong> accepts the current file and clears that finding from saved scans. If it fails, the error is shown.</li>
         <li><strong>Behavior Monitoring</strong> watches safe files for access outside their allowed areas or to private data. It needs admin rights. The response is alert only by default; auto-quarantine is opt-in. <strong>Guard Everything</strong> is an optional layer that watches any program.</li>
         <li>Toasts are silent and have no sound. By default they only appear for High and Critical findings, and you can change that minimum. Clean files never generate alerts.</li>
       </ul>
@@ -166,6 +166,9 @@ const SECTIONS: HelpSection[] = [
           . Include the file name and what Vigil showed.
         </li>
         <li>Packed cheats show as <strong>Packed (no harmful traits)</strong> because packers such as Themida or VMProtect hide a file's contents, which Vigil can't fully inspect. Packing is common for cheats and game mods, so it's shown for your information rather than as a threat.</li>
+        <li><strong>Vigil was closed unexpectedly last session</strong> means the previous session ended without a normal quit. Windows shutdown, restart, logoff and power-off are not treated as unexpected. A process that ends Vigil while Windows keeps running still shows this note.</li>
+        <li><strong>Hidden process suspected</strong> compares two Windows process lists. Short-lived programs, including helpers Vigil starts itself, can disappear between the two lists. Vigil checks again and only reports a process that is still running and still missing.</li>
+        <li>The <strong>Windows Security note</strong> about Defender real-time protection stays hidden after you dismiss it, including after restarts and updates.</li>
       </ul>
     ),
   },

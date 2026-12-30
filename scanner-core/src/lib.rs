@@ -803,7 +803,10 @@ rule Custom_Beacon_PE {
         assert!(fields.contains(&"Authenticode Signature"));
         assert!(fields.contains(&"Startup / Persistence"));
         assert!(fields.contains(&"Active Process / Memory"));
-        assert!(fields.contains(&"Prefetch Run Count"));
+        assert!(!fields.contains(&"Prefetch Run Count"), "running a safe file is not drift");
+        let mut atime_only = base.clone();
+        atime_only.last_accessed = Some("2026-12-29T23:54:27Z".to_string());
+        assert!(diff_safe_file_baseline(&base, &atime_only, false, None).is_empty(), "Last Access Time is not drift");
         assert!(fields.contains(&"Zone.Identifier (MOTW)"));
 
         // End-to-end baseline creation, file modification, drift detection, and update_baseline

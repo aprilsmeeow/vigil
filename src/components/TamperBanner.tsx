@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { defenderDisabledNoticeDismissed, dismissDefenderDisabledNotice } from "../api";
 import { ShieldAlert, AlertTriangle, Info, X } from "lucide-react";
 import type { StartupIntegrityStatus } from "../types";
 
@@ -8,11 +9,15 @@ interface TamperBannerProps {
 
 export function TamperBanner({ status }: TamperBannerProps) {
   const [dismissed, setDismissed] = useState(false);
+  const [defenderDismissed, setDefenderDismissed] = useState(true);
+  useEffect(() => {
+    defenderDisabledNoticeDismissed().then(setDefenderDismissed).catch(() => setDefenderDismissed(false));
+  }, []);
   if (!status || dismissed) return null;
 
   const hasTamper = !status.integrity_ok && status.tamper_findings.length > 0;
   const hasShutdown = status.unexpected_shutdown;
-  const hasDefenderDisabled = Boolean(status.defender?.disabled_warning);
+  const hasDefenderDisabled = Boolean(status.defender?.disabled_warning) && !defenderDismissed;
   const hasNoDefender = Boolean(
     status.defender && !status.defender.available && status.defender.not_installed_note
   );
@@ -67,7 +72,13 @@ export function TamperBanner({ status }: TamperBannerProps) {
       <button
         type="button"
         className="btn-icon tamper-dismiss"
-        onClick={() => setDismissed(true)}
+        onClick={() => {
+          setDismissed(true);
+          if (status.defender?.disabled_warning) {
+            setDefenderDismissed(true);
+            void dismissDefenderDisabledNotice().catch(() => {});
+          }
+        }}
         aria-label="Dismiss note"
         title="Dismiss"
       >

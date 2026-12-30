@@ -59,11 +59,15 @@ pub fn is_executable_type(path: &str) -> bool {
 
 pub fn is_drop_folder(path: &str) -> bool {
     let n = norm(path);
-    n.contains("\\temp\\")
-        || n.contains("\\tmp\\")
-        || n.contains("\\appdata\\")
-        || n.contains("\\startup\\")
-        || n.contains("\\programdata\\")
+    // Match whole directory names only. A file in Documents (for example Documents\Cheats)
+    // is never described as being in a typical drop folder.
+    let parts: Vec<&str> = n.split('\\').collect();
+    let dirs = if parts.len() > 1 { &parts[..parts.len() - 1] } else { &[] };
+    if dirs.contains(&"documents") {
+        return false;
+    }
+    dirs.iter()
+        .any(|c| matches!(*c, "temp" | "tmp" | "appdata" | "startup" | "programdata"))
 }
 
 fn parent_dir(path: &str) -> String {
@@ -432,10 +436,24 @@ const RUNTIME_FILE: &str = "lineage_runtime.json";
 const QUEUE_FILE: &str = "lineage_scan_queue.json";
 
 pub fn load_runtime_edges(data_dir: &Path) -> Vec<RuntimeEdge> {
-    fs::read_to_string(data_dir.join(RUNTIME_FILE))
+    let edges: Vec<RuntimeEdge> = fs::read_to_string(data_dir.join(RUNTIME_FILE))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    edges.into_iter().filter(|e| !is_bogus_open_drop(e)).collect()
+}
+
+/// Older versions recorded Kernel-File "Create" (ID 12, any open) as a drop, including opens by
+/// Vigil itself. Those stored edges are hidden.
+pub fn is_bogus_open_drop(e: &RuntimeEdge) -> bool {
+    if e.relation != "dropped" {
+        return false;
+    }
+    if e.detail.contains("Kernel-File Create)") {
+        return true;
+    }
+    let parent = file_name_of(&e.parent_path).to_ascii_lowercase();
+    parent == "vigil.exe" && e.detail.contains("Kernel-File")
 }
 
 pub fn record_runtime_edges(data_dir: &Path, edges: &[RuntimeEdge]) {
@@ -1380,6 +1398,12 @@ fn op_is_spawn(op: &str) -> bool {
     o == "processstart" || o == "process_start" || o == "spawn"
 }
 
+pub fn is_vigil_process(image_path: &str, process_name: &str) -> bool {
+    let name = file_name_of(image_path).to_ascii_lowercase();
+    let pn = process_name.to_ascii_lowercase();
+    name == "vigil.exe" || pn == "vigil.exe" || name.starts_with("vigil_") && name.ends_with(".exe")
+}
+
 fn op_is_write(op: &str) -> bool {
     let o = op.to_ascii_lowercase();
     o.contains("create") || o.contains("write") || o.contains("rename") || o == "drop"
@@ -1419,6 +1443,14 @@ pub fn record_runtime_lineage_events(
         } else if op_is_write(&ev.operation) && is_executable_type(&ev.target_path) {
             // Writing its own image is not a "drop" of another file
             if norm(&ev.target_path) == norm(&ev.image_path) {
+                continue;
+            }
+            // Plain "Create" was logged for every open (Kernel-File ID 12) before 1.2.9.
+            if ev.operation.eq_ignore_ascii_case("Create") {
+                continue;
+            }
+            // Vigil's own reads/opens and scans are not drops.
+            if is_vigil_process(&ev.image_path, &ev.process_name) {
                 continue;
             }
             out.edges.push(RuntimeEdge {
@@ -1772,4 +1804,82 @@ mod lineage_tests {
         assert_eq!(fs::read(&c).unwrap(), b"AAAA-dropper");
         assert!(vault.list().unwrap().is_empty());
     }
+
+    #[test]
+    fn documents_cheats_is_not_a_typical_drop_folder() {
+        assert!(!is_drop_folder(r"C:\Users\Adrian\Documents\Cheats\Nyx.dll"));
+        assert!(is_drop_folder(r"C:\Users\Adrian\AppData\Local\Temp\a.exe"));
+        assert!(!is_drop_folder(r"C:\Users\Adrian\Documents\TempNotes\a.dll"));
+    }
+
+    #[test]
+    fn open_events_and_vigil_itself_are_not_recorded_as_drops() {
+        let dir = tempdir().unwrap();
+        let mut events = vec![
+            BehaviorEvent {
+                timestamp: "t".into(),
+                pid: 620,
+                process_name: "Vigil.exe".into(),
+                image_path: r"C:\Program Files\Vigil\Vigil.exe".into(),
+                operation: "CreateNewFile".into(),
+                target_path: r"C:\Games\SteamWorkshop64.exe".into(),
+                outside_scope: false,
+                private_data_category: None,
+                detail: String::new(),
+                related_pid: None,
+                command_line: None,
+            },
+            BehaviorEvent {
+                timestamp: "t".into(),
+                pid: 4,
+                process_name: "svchost.exe".into(),
+                image_path: r"C:\Windows\System32\svchost.exe".into(),
+                operation: "Create".into(),
+                target_path: r"C:\Games\SteamWorkshop64.exe".into(),
+                outside_scope: false,
+                private_data_category: None,
+                detail: String::new(),
+                related_pid: None,
+                command_line: None,
+            },
+            BehaviorEvent {
+                timestamp: "t2".into(),
+                pid: 50,
+                process_name: "dropper.exe".into(),
+                image_path: r"C:\Users\a\Downloads\dropper.exe".into(),
+                operation: "CreateNewFile".into(),
+                target_path: r"C:\Users\a\AppData\Local\Temp\payload.exe".into(),
+                outside_scope: false,
+                private_data_category: None,
+                detail: String::new(),
+                related_pid: None,
+                command_line: None,
+            },
+        ];
+        record_runtime_lineage_events(&mut events, dir.path());
+        let edges = load_runtime_edges(dir.path());
+        assert_eq!(edges.len(), 1);
+        assert!(edges[0].child_path.ends_with("payload.exe"));
+    }
+
+    #[test]
+    fn stored_kernel_file_create_drops_are_hidden() {
+        let bogus = RuntimeEdge {
+            parent_path: r"C:\Windows\System32\svchost.exe".into(),
+            parent_pid: 17404,
+            relation: "dropped".into(),
+            child_path: r"C:\Games\SteamWorkshop64.exe".into(),
+            child_pid: None,
+            child_command_line: None,
+            timestamp: "t".into(),
+            detail: "Sentry (ETW Kernel-File Create): svchost.exe (PID 17404) wrote executable C:\\Games\\SteamWorkshop64.exe".into(),
+        };
+        assert!(is_bogus_open_drop(&bogus));
+        let real = RuntimeEdge {
+            detail: "Sentry (ETW Kernel-File CreateNewFile): dropper.exe (PID 50) wrote executable C:\\Temp\\payload.exe".into(),
+            ..bogus.clone()
+        };
+        assert!(!is_bogus_open_drop(&real));
+    }
+
 }

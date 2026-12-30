@@ -691,7 +691,7 @@ export async function updateMalwareHashesFeed(): Promise<MalwareHashStatus> {
 // Browser preview keeps a simulated admin mode in memory.
 const previewAdmin: import("./types").AdminModeStatus = {
   supported: true, state: "off", elevated: false, copy_version: null,
-  current_version: "1.2.8", prompt_refresh: false, error: null,
+  current_version: "1.2.9", prompt_refresh: false, error: null,
 };
 
 export async function getAdminMode(): Promise<import("./types").AdminModeStatus> {
@@ -740,7 +740,7 @@ export async function deleteQuarantinedPermanently(id: string, includeFamily: bo
 
 export async function checkForUpdates(): Promise<import("./types").UpdateCheck> {
   if (!isTauriRuntime()) {
-    return { current_version: "1.2.8", latest_version: "1.2.8", update_available: false, release_url: "", notes_excerpt: "", checksum_available: false, setup_name: null };
+    return { current_version: "1.2.9", latest_version: "1.2.9", update_available: false, release_url: "", notes_excerpt: "", checksum_available: false, setup_name: null };
   }
   return tauriInvoke("check_for_updates");
 }
@@ -768,4 +768,19 @@ export async function installUpdate(): Promise<void> {
 export async function openReleasePage(url: string): Promise<void> {
   if (!isTauriRuntime()) return;
   return tauriInvoke("open_release_page", { url });
+}
+
+export async function dismissDefenderDisabledNotice(): Promise<void> {
+  if (!isTauriRuntime()) {
+    try { localStorage.setItem("vigil.defenderNoticeDismissed", "1"); } catch { /* ignore */ }
+    return;
+  }
+  return invoke<void>("dismiss_defender_disabled_notice");
+}
+
+export async function defenderDisabledNoticeDismissed(): Promise<boolean> {
+  if (!isTauriRuntime()) {
+    try { return localStorage.getItem("vigil.defenderNoticeDismissed") === "1"; } catch { return false; }
+  }
+  return invoke<boolean>("defender_disabled_notice_dismissed");
 }

@@ -189,6 +189,8 @@ impl SettingsStore {
         }
         settings.watch_mode_enabled = current.watch_mode_enabled;
         settings.watch_paused = current.watch_paused;
+        settings.defender_disabled_notice_dismissed =
+            settings.defender_disabled_notice_dismissed || current.defender_disabled_notice_dismissed;
         self.save(&settings)?;
         self.load_for_ui()
     }

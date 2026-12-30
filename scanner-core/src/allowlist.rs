@@ -258,19 +258,7 @@ pub fn diff_safe_file_baseline(
         });
     }
 
-    // 7. Prefetch run count increased
-    if let Some(cur_cnt) = current.prefetch_run_count {
-        let base_cnt = baseline.prefetch_run_count.unwrap_or(0);
-        if cur_cnt > base_cnt {
-            diffs.push(SafeFileFieldDiff {
-                field: "Prefetch Run Count".to_string(),
-                baseline_value: base_cnt.to_string(),
-                current_value: cur_cnt.to_string(),
-                detail: "Windows Prefetch indicates this file executed since the baseline was captured"
-                    .to_string(),
-            });
-        }
-    }
+    // 7. Prefetch run count is not drift: it increases whenever the user runs the file.
 
     // 8. Last-access time or Zone.Identifier changed
     if baseline.zone_identifier != current.zone_identifier {
@@ -286,18 +274,9 @@ pub fn diff_safe_file_baseline(
                 .unwrap_or_else(|| "None".to_string()),
             detail: "Mark-of-the-Web download origin metadata changed".to_string(),
         });
-    } else if baseline.last_accessed.is_some()
-        && current.last_accessed.is_some()
-        && baseline.last_accessed != current.last_accessed
-    {
-        diffs.push(SafeFileFieldDiff {
-            field: "Last Access Time".to_string(),
-            baseline_value: baseline.last_accessed.clone().unwrap_or_default(),
-            current_value: current.last_accessed.clone().unwrap_or_default(),
-            detail: "Filesystem last-access timestamp (atime) changed since baseline".to_string(),
-        });
     }
-
+    // Last Access Time is intentionally ignored: reading the file (a scan, Explorer, AV,
+    // or Vigil itself) updates it, so it is not evidence that a safe file changed.
     diffs
 }
 
